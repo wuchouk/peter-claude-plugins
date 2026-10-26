@@ -20,14 +20,12 @@ if [ -z "$REPO_ROOT" ]; then
   exit 0
 fi
 
-STATE_FILE="$REPO_ROOT/.claude/pipeline-state.json"
-if [ ! -f "$STATE_FILE" ]; then
-  echo "null"
-  exit 0
-fi
+# shellcheck source=/dev/null
+. "$(cd "$(dirname "$0")" && pwd)/pipeline-lib.sh"
+STATE=$(pipeline_read_state "$REPO_ROOT")
 
 if [ -n "$FIELD" ]; then
-  jq -r --arg s "$STEP" --arg f "$FIELD" '.[$s][$f] // "null"' "$STATE_FILE"
+  jq -r --arg s "$STEP" --arg f "$FIELD" '.[$s][$f] // "null"' <<< "$STATE"
 else
-  jq -c --arg s "$STEP" '.[$s] // null' "$STATE_FILE"
+  jq -c --arg s "$STEP" '.[$s] // null' <<< "$STATE"
 fi

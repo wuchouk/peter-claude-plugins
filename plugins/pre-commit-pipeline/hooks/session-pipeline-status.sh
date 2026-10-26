@@ -40,7 +40,6 @@ if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
   exit 0
 fi
 
-STATE_FILE="$REPO_ROOT/.claude/pipeline-state.json"
 NOW_EPOCH=$(date +%s)
 
 # 步驟清單與指令名都從 pipeline-steps.json 讀（gates.commit + help 的第一個字），不在這裡寫死
@@ -54,8 +53,9 @@ for step in $COMMIT_KEYS; do
 done
 [ -n "$COMMIT_CMDS" ] || COMMIT_CMDS="(pipeline-steps.json 讀不到，見 README)"
 
-# 沒 marker 檔 → 提示需要跑哪些
-if [ ! -f "$STATE_FILE" ]; then
+# 沒 marker 檔、或是舊工作留下的過期檔（pipeline_read_state 回 {}）→ 提示需要跑哪些
+STATE=$(pipeline_read_state "$REPO_ROOT" 2>/dev/null)
+if [ "$STATE" = "{}" ]; then
   cat <<EOF
 [pre-commit-pipeline] uncommitted changes detected, no pipeline markers yet.
   next commit will require: ${COMMIT_CMDS}
@@ -66,7 +66,7 @@ fi
 # 有 marker 檔 → 算最新 marker 時間
 LATEST_EPOCH=0
 for step in $COMMIT_KEYS; do
-  TS=$(jq -r --arg s "$step" '.[$s].done_at // .[$s].verified_at // empty' "$STATE_FILE" 2>/dev/null || true)
+  TS=$(jq -r --arg s "$step" '.[$s].done_at // .[$s].verified_at // empty' <<< "$STATE" 2>/dev/null || true)
   if [ -n "$TS" ]; then
     EPOCH=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$TS" +%s 2>/dev/null || echo 0)
     if [ "$EPOCH" -gt "$LATEST_EPOCH" ]; then

@@ -71,6 +71,63 @@ _pipeline_repo_root() {
   fi
 }
 
+# pipeline_read_state <repo_root>
+#   Prints .claude/pipeline-state.json, or "{}" when it is absent, empty, or left
+#   behind by another line of work. Every reader AND every writer goes through
+#   this, so a stale file is never interpreted and the next write replaces it.
+#
+#   The file is gitignored, so it survives a branch switch. The desktop app
+#   reuses old worktree folders for new sessions, and the previous task's tests
+#   evidence (screenshots that no longer exist) and regression demands then
+#   blocked an unrelated commit (FloenAi/platform, 2026-10-24 and 10-26).
+#   "Belongs to this line of work" = for every entry,
+#     1. first_marked_head is HEAD or an ancestor of it, and
+#     2. the branch it was marked on (`branch`) is the current branch.
+#   Rule 1 alone misses the common case: a step is marked BEFORE the commit that
+#   consumes it, so a one-commit branch leaves first_marked_head on the base
+#   commit, which every later branch off main still contains. Rule 2 catches
+#   that; rule 1 covers markers written before `branch` existed. Either side
+#   detached (rebase in progress, marked on a detached HEAD) skips rule 2.
+#   One foreign entry expires the WHOLE file: the tests payload is what does the
+#   damage and it cannot be judged on its own.
+#
+#   A rebase or reset that drops the marked commit, or a branch rename, also
+#   expires the file. That costs a re-run of the steps, never a pass the gate
+#   would not otherwise give. Entries without first_marked_head (the bare
+#   regression/repro annotations) carry no evidence either way and are skipped.
+#   JSON that does not parse is returned as-is, so callers keep failing loudly
+#   on it instead of it silently becoming "no markers".
+#   Prints a one-line note to stderr when it discards a stale file.
+pipeline_read_state() {
+  local repo="$1" file state marks cur_head cur_branch h b why
+  file="$repo/.claude/pipeline-state.json"
+  if [ ! -s "$file" ]; then echo '{}'; return 0; fi
+  state=$(cat "$file")
+  marks=$(jq -r '.[]? | objects | select(.first_marked_head | type == "string")
+                 | [.first_marked_head, (.branch // "" | tostring)] | @tsv' <<< "$state" 2>/dev/null | sort -u) \
+    || { printf '%s\n' "$state"; return 0; }
+  cur_head=$(cd "$repo" && git rev-parse --verify --quiet HEAD 2>/dev/null || echo "no-head")
+  cur_branch=$(cd "$repo" && git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  while IFS=$'\t' read -r h b; do
+    [ -n "$h" ] || continue
+    why=""
+    if [ -n "$b" ] && [ -n "$cur_branch" ] && [ "$b" != "$cur_branch" ]; then
+      why="蓋章時在分支 $b，現在是 $cur_branch"
+    elif [ "$h" = "no-head" ] && [ "$cur_head" = "no-head" ]; then
+      continue
+    # The hex check keeps a hand-edited value from being read as a git option.
+    elif [ "$cur_head" = "no-head" ] || ! [[ "$h" =~ ^[0-9a-f]{7,64}$ ]] \
+      || ! (cd "$repo" && git merge-base --is-ancestor "$h" HEAD 2>/dev/null); then
+      why="蓋章時的 HEAD ${h:0:12} 不在目前分支的歷史上"
+    fi
+    [ -z "$why" ] && continue
+    echo "[pre-commit-pipeline] 忽略過期的 .claude/pipeline-state.json（${why}，是舊工作留下的），視為沒有任何 marker" >&2
+    echo '{}'
+    return 0
+  done <<< "$marks"
+  printf '%s\n' "$state"
+}
+
 # Does this git understand the pathspec magic the docs-only rule is written in?
 # `:(exclude)` and `:(glob)` need git >= 1.9. On an older git every pathspec
 # below errors out, and code that reads "no output" as "no non-docs files" would
@@ -292,7 +349,7 @@ pipeline_eval_gate() {
   _pipeline_repo_root; repo_root="$_PIPELINE_REPO_ROOT"
   [ -z "$repo_root" ] && return 0  # not a git repo: let git itself decide
 
-  local staged_hash now_epoch state_file mark_cmd cur_head
+  local staged_hash now_epoch mark_cmd cur_head
   staged_hash=$(cd "$repo_root" && bash "$_PIPELINE_LIB_DIR/compute-staged-hash.sh")
   now_epoch=$(date +%s)
   # --verify matters on an unborn branch: plain `git rev-parse HEAD` prints
@@ -300,11 +357,10 @@ pipeline_eval_gate() {
   # becomes the two-line string "HEAD\nno-head". Harmless while nothing read
   # this field; it is load-bearing now that round condition 1 compares it.
   cur_head=$(cd "$repo_root" && git rev-parse --verify --quiet HEAD 2>/dev/null || echo "no-head")
-  state_file="$repo_root/.claude/pipeline-state.json"
   mark_cmd="bash ~/peter-claude-plugins/plugins/pre-commit-pipeline/scripts/pipeline-mark-done.sh"
 
-  local state="{}"
-  [ -f "$state_file" ] && state=$(cat "$state_file")
+  local state
+  state=$(pipeline_read_state "$repo_root")
 
   # Pass 1 — read every step's marker. Kept in index-aligned arrays because the
   # round rule asks about steps positioned AFTER the one being judged.
@@ -466,12 +522,11 @@ pipeline_eval_gate() {
 #   handled here (the gate itself already blocks that case).
 pipeline_check_evidence() {
   local label="${1:-pre-commit-pipeline}" msg="${2:-}"
-  local repo_root state_file entry
+  local repo_root entry
   _pipeline_repo_root; repo_root="$_PIPELINE_REPO_ROOT"
   [ -z "$repo_root" ] && return 0
-  state_file="$repo_root/.claude/pipeline-state.json"
-  [ -f "$state_file" ] || return 0
-  entry=$(jq -c '.tests // null' "$state_file" 2>/dev/null || echo null)
+  # 2>/dev/null: the gate already printed the stale-file note on this run.
+  entry=$(pipeline_read_state "$repo_root" 2>/dev/null | jq -c '.tests // null' 2>/dev/null || echo null)
   [ "$entry" = "null" ] && return 0
 
   # Evidence rules (2026-09-14 rewrite — the previous check only verified that

@@ -611,6 +611,103 @@ rm -f .claude/pipeline-state.json
 out=$(guard_from_primary "{\"cwd\":\"$WT\",\"tool_input\":{\"command\":\"git commit -m \\\"feat: x\\\"\"}}") && rc=0 || rc=$?
 [ "$rc" = "2" ] && pass "V3 payload cwd 的 repo 沒蓋章 → 擋下" || fail "V3 沒蓋章卻放行（rc=$rc）：$out"
 
+echo ""
+echo "=== W) 狀態檔是別條工作線留下的 → 整份視為過期（桌面 app 重用 worktree 資料夾，2026-10-24／10-26）==="
+enforce_run() {   # $1 = commit message first line
+  E_OUT=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; pipeline_enforce commit test "$1" ) 2>&1 ) \
+    && E_RC=0 || E_RC=$?
+}
+FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
+
+# W1 — 舊分支（只有一個 commit）蓋滿章、tests 帶著指向不存在截圖的 evidence 與 regression，
+#      切到從 base 開的新分支。章是在 commit 之前蓋的，所以 first_marked_head 是 base——
+#      新分支的祖先。這正是事故的形狀，只看祖先關係抓不到，要靠 branch 欄位。
+new_repo stale-branch
+BASE_BRANCH=$(git symbolic-ref --short HEAD)
+git checkout -qb old-work
+add_lines app.py 5 OLD
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+break_evidence
+jq '.tests.regression = {"test": "tests/old.spec.ts"}' .claude/pipeline-state.json > .claude/s.tmp \
+  && mv .claude/s.tmp .claude/pipeline-state.json
+PIPELINE_SKIP=1 git commit -qm "feat: old" --no-verify
+git checkout -q "$BASE_BRANCH" && git checkout -qb new-work
+{ jq -e '.tests.evidence.render' .claude/pipeline-state.json >/dev/null \
+  && git merge-base --is-ancestor "$(jq -r '.tests.first_marked_head' .claude/pipeline-state.json)" HEAD \
+  && [ "$(jq -r '.tests.branch' .claude/pipeline-state.json)" = "old-work" ]; } \
+  && pass "W1 前置條件：舊狀態檔還在、蓋章 HEAD 是新分支的祖先、branch=old-work" \
+  || fail "W1 前置條件不成立，這個情境沒測到東西"
+add_lines app.py 3 NEW
+gate_run commit
+{ [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
+  && printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
+  && pass "W1 舊章不算數，照「沒有 marker」擋下並說明原因" || fail "W1 gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+[ "$(bash "$PLUGIN/scripts/read-marker.sh" tests 2>/dev/null)" = "null" ] \
+  && pass "W1 read-marker 也看不到舊 tests" || fail "W1 read-marker 仍回傳舊 tests"
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null 2>&1; done
+jq -e '(.tests.evidence // null) == null and (.tests.regression // null) == null' .claude/pipeline-state.json >/dev/null \
+  && pass "W1 下一次寫入重建狀態檔，舊 evidence／regression 消失" || fail "W1 寫入後舊欄位還在：$(cat .claude/pipeline-state.json)"
+enforce_run "feat: new"
+[ "$E_RC" = "0" ] && pass "W1 重跑三步後放行（不被舊截圖擋）" || fail "W1 仍被擋：$E_OUT"
+bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
+git add .gitignore
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null 2>&1; done
+if git commit -qm "feat: new" 2>/dev/null; then pass "W1 真實 git commit 通過"; else fail "W1 真實 git commit 被擋"; fi
+
+# W1b — 舊格式（沒有 branch 欄位）且蓋章 HEAD 在另一條分支上 → 靠祖先關係判定過期
+new_repo stale-foreign-head
+BASE_BRANCH=$(git symbolic-ref --short HEAD)
+git checkout -qb old-work
+add_lines app.py 5 OLD
+PIPELINE_SKIP=1 git commit -qm "feat: old 1" --no-verify
+add_lines app.py 3 OLD2
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+break_evidence
+jq 'with_entries(.value |= del(.branch))' .claude/pipeline-state.json > .claude/s.tmp \
+  && mv .claude/s.tmp .claude/pipeline-state.json
+PIPELINE_SKIP=1 git commit -qm "feat: old 2" --no-verify
+git checkout -q "$BASE_BRANCH" && git checkout -qb new-work
+add_lines app.py 3 NEW
+gate_run commit
+{ [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
+  && printf '%s' "$GATE_OUT" | grep -q "不在目前分支的歷史上"; } \
+  && pass "W1b 沒有 branch 欄位時，蓋章 HEAD 不是祖先 → 過期" || fail "W1b gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+
+# W2 — 同一條線前進：蓋章後另外 commit 了別的檔案，蓋章的 HEAD 仍是祖先 → 章照舊有效
+new_repo stale-ancestor
+echo base > other.txt && git add other.txt && PIPELINE_SKIP=1 git commit -qm "other" --no-verify
+add_lines app.py 5 A
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+MARKED_HEAD=$(git rev-parse HEAD)
+echo more >> other.txt
+PIPELINE_SKIP=1 git commit -q --no-verify -o other.txt -m "WIP: 另一個檔"
+{ [ "$(git rev-parse HEAD)" != "$MARKED_HEAD" ] && git diff --cached --name-only | grep -qx app.py; } \
+  && pass "W2 前置條件：HEAD 已前進、app.py 仍在 staged" || fail "W2 前置條件不成立"
+gate_run commit
+{ [ "$GATE_RC" = "0" ] && ! printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
+  && pass "W2 蓋章的 HEAD 是祖先 → 章照舊有效、放行" || fail "W2 被當成過期（rc=$GATE_RC）：$GATE_OUT"
+
+# W3 — first_marked_head 指向不存在的 commit → 過期
+new_repo stale-missing-commit
+add_lines app.py 5 A
+for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+jq --arg h "$FAKE_HEAD" 'with_entries(.value.first_marked_head = $h)' .claude/pipeline-state.json > .claude/s.tmp \
+  && mv .claude/s.tmp .claude/pipeline-state.json
+gate_run commit
+{ [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
+  && printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
+  && pass "W3 不存在的 commit → 視為過期、照沒有 marker 擋下" || fail "W3 gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+bash "$MARK" simplify >/dev/null 2>&1
+[ "$(jq -c 'keys' .claude/pipeline-state.json)" = '["simplify"]' ] \
+  && pass "W3 寫入時覆蓋：只剩新蓋的 simplify" || fail "W3 舊鍵沒被丟掉：$(jq -c 'keys' .claude/pipeline-state.json)"
+
+# W4 — 檔案本身是壞 JSON：不能被當成「沒有 marker」悄悄吞掉（寫入要失敗、留著檔）
+new_repo stale-bad-json
+add_lines app.py 5 A
+printf '{not json' > .claude/pipeline-state.json
+if bash "$MARK" simplify >/dev/null 2>&1; then fail "W4 壞 JSON 被默默覆寫"; else pass "W4 壞 JSON 寫入失敗、不覆寫"; fi
+[ "$(cat .claude/pipeline-state.json)" = '{not json' ] && pass "W4 原檔保留" || fail "W4 原檔被改了"
+
 cd "$WORK" || exit 1
 echo ""
 if [ "$FAILED" -eq 0 ]; then

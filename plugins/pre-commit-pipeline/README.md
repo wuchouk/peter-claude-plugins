@@ -260,9 +260,9 @@ claude plugins install pre-commit-pipeline@peter-claude-plugins
 
 ```json
 {
-  "simplify":         { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "staged_hash": "...", "staged_tree": "..." },
-  "review":           { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "staged_hash": "...", "staged_tree": "..." },
-  "tests":            { "verified_at": "...", "first_marked_at": "...", "first_marked_head": "...", "staged_hash": "...", "staged_tree": "...",
+  "simplify":         { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "..." },
+  "review":           { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "..." },
+  "tests":            { "verified_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "...",
                         "decisions": [...], "evidence_required": ["render"], "evidence": {...}, "regression": {...} }
 }
 ```
@@ -277,7 +277,30 @@ claude plugins install pre-commit-pipeline@peter-claude-plugins
 
 `first_marked_head` = 寫下它時的 `HEAD`，「這一輪」就是靠它界定的——commit 會推進 HEAD，對不上就是另一輪。**round 判定的條件 1 讀的就是這個欄位**。
 
+`branch` = 寫下它時所在的分支（detached HEAD 時不寫）。只用來判斷整份狀態檔是不是舊工作留下的，見下一節。
+
 `tests` 專屬的三個欄位由 `/verify-tests` 寫入，並受 `pipeline_check_evidence()` 硬檢查（**會擋，不是慣例**）：`evidence_required` 是這次 diff 需要的證據種類（依 `docs/verification/config.yaml` 判定，例如改到 UI 就要 `render`）、`evidence` 是各種類對應的**真實產物路徑**、`regression` 則在 `fix` 開頭的 commit 上必填（`test` 指向回填的迴歸測試，或 `skip_reason` 說明為何無法自動化）。guard 驗每個證據路徑是存在且非空的檔案或目錄；`live` 由 guard 自己從 staged diff 對 `layers.external_sources.paths` 推導（不信 marker 的 `evidence_required`），並驗 probe JSON 的 `pass: true` 與它比命中的 staged 檔案新；無法真連線時在 `decisions[]` 記一筆 `type: live, status: skipped` 附理由。`repro`（`pipeline-mark-done.sh repro --report … --path … --spec|--probe …`，由 triage-report 寫）標記「這個 fix 回答哪個問題回報、使用者描述的路徑是什麼」：之後的 `fix` commit 必須讓那個 spec 在 staged diff 裡新增或修改（或 probe 在改動後 pass），沒有 skip。內容是否真的對應這次改動仍由寫的人負責。
+
+### 舊工作留下的狀態檔一律作廢
+
+狀態檔是 gitignore 的，切分支不會帶走它。Claude 桌面 app 會把舊 session 的 worktree 資料夾重用給新 session，
+新分支上就留著上一個任務的 `tests.evidence`（指向已經不存在的截圖）和 `regression` 要求，新工作的 commit 因此被擋，
+而且 auto mode 不准 agent 自己清，每次都要使用者手動介入（FloenAi/platform，2026-10-24、10-26 各一次）。
+
+所有讀寫狀態檔的地方（gate、evidence 檢查、`pipeline-mark-done.sh` 三種寫法、`read-marker.sh`、SessionStart 提示）
+都經過同一個 `pipeline_read_state()`。只要有任何一個 entry 符合下列任一條，**整份**檔案視為不存在：
+
+1. `branch` 跟目前分支不同（兩邊都不是 detached 時才比）。
+2. `first_marked_head` 不是目前 `HEAD` 本身或祖先，或那個 commit 根本不存在。
+
+只看第 2 條抓不到事故本身的形狀：章是在 commit **之前**蓋的，只有一個 commit 的分支留下的 `first_marked_head`
+就是它的分岔點，之後從 main 開的每條新分支都包含它。第 1 條補這個洞；第 2 條則涵蓋還沒有 `branch` 欄位的舊 marker。
+
+作廢的意思是「當作沒有任何 marker」：gate 照常列出三個缺少的步驟，並多印一行說明為什麼忽略舊檔；
+不讀它的 evidence／regression。讀取路徑不刪檔，下一次 `pipeline-mark-done.sh` 寫入時從 `{}` 重建、覆蓋掉舊內容。
+JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
+
+代價：rebase、`git reset` 掉蓋章時的 commit、或把分支改名，也會讓章作廢，要重跑一次三個步驟。方向只會更嚴，不會多放行。
 
 ## 工作流程
 
@@ -364,6 +387,11 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | U | 不存在的 gate 名稱／`gates.commit` 是空陣列／`pipeline-steps.json` 讀不到（有／沒有 `set -u`，外加真的 PreToolUse hook） | 擋下並說明原因，hook 以 exit 2 結束（修正前三種都會放行） |
 | K | 三個章同秒連打 | 放行（5 秒規則已移除） |
 | L | `staged_tree` 指向已不存在的物件 | 擋下（算不出變動量就退回嚴格，不 fail open） |
+| W1 | 舊分支（一個 commit）的狀態檔帶著不存在的截圖與 regression，切到新分支 | 照「沒有 marker」擋下並說明；重跑三步後放行，真實 commit 通過，舊欄位消失 |
+| W1b | 沒有 `branch` 欄位的舊 marker，蓋章 HEAD 在另一條分支上 | 過期 |
+| W2 | 蓋章後同一條分支又 commit 了別的檔案 | 章照舊有效、放行 |
+| W3 | `first_marked_head` 指向不存在的 commit | 過期；下一次寫入只留新章 |
+| W4 | 狀態檔是壞 JSON | 寫入失敗、原檔保留（不被當成過期吞掉） |
 
 ## 上線（在 worktree 改完之後）
 
@@ -380,6 +408,9 @@ cache 副本，而它在 git 之前就擋——不同步的話會變成 git 層�
 雜湊不符／檔案有 drift／情境測試沒過時還原回去並明講「已還原」。`tests/promote-scenarios.sh`
 的 P7 就在驗這條路徑。
 
+> 2026-10-26 的「舊工作狀態檔作廢」讓閘門在 rebase／reset／改分支名時變嚴，但進行中的 session 不受影響：
+> 舊版 mark-done 寫的 marker 沒有 `branch`，只走祖先判定，同一條分支上照常有效。
+>
 > **這支腳本的前提**：2026-09-20 這次的改動只會讓閘門**變寬**，且新舊 state 格式雙向相容，
 > 所以上線時間點不必避開進行中的 session。**日後若改成更嚴的規則，這個假設不成立**——那時要先
 > 確認沒有 session 正卡在 commit 中途，或改成分階段上線。

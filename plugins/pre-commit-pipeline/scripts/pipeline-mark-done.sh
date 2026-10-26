@@ -46,8 +46,7 @@ if [ "$STEP" = "regression" ]; then
   fi
   STATE_FILE="$REPO_ROOT/.claude/pipeline-state.json"
   mkdir -p "$REPO_ROOT/.claude"
-  STATE='{}'
-  [ -f "$STATE_FILE" ] && STATE=$(cat "$STATE_FILE")
+  STATE=$(pipeline_read_state "$REPO_ROOT")
   FIELD="test"
   [ "$MODE" = "--skip" ] && FIELD="skip_reason"
   echo "$STATE" | jq --arg v "$VAL" ".tests.regression.${FIELD} = \$v" > "$STATE_FILE"
@@ -84,8 +83,7 @@ if [ "$STEP" = "repro" ]; then
   [ -n "$REPO_ROOT" ] || { echo "Not in a git repo — marker not written" >&2; exit 1; }
   STATE_FILE="$REPO_ROOT/.claude/pipeline-state.json"
   mkdir -p "$REPO_ROOT/.claude"
-  STATE='{}'
-  [ -f "$STATE_FILE" ] && STATE=$(cat "$STATE_FILE")
+  STATE=$(pipeline_read_state "$REPO_ROOT")
   # `head` binds the marker to this change: the gates enforce it only while
   # that commit is an ancestor of HEAD and the spec has not been touched since
   # (so a fix that already landed, or a later unrelated session, is never
@@ -156,10 +154,9 @@ STATE_DIR="$REPO_ROOT/.claude"
 STATE_FILE="$STATE_DIR/pipeline-state.json"
 mkdir -p "$STATE_DIR"
 
-STATE='{}'
-if [ -f "$STATE_FILE" ] && [ -s "$STATE_FILE" ]; then
-  STATE=$(cat "$STATE_FILE")
-fi
+# pipeline_read_state: "{}" for a missing/empty file or one left by another line
+# of work (the stale entries are dropped here, by this write).
+STATE=$(pipeline_read_state "$REPO_ROOT")
 # An empty (0-byte) state file used to feed jq an empty input: jq printed
 # nothing, that nothing was written back over the file, and the script still
 # reported success. The marker silently did not exist, which the gate then read
@@ -197,6 +194,9 @@ fi
 # --verify: on an unborn branch plain `git rev-parse HEAD` prints "HEAD" to
 # stdout before failing, so the field would become "HEAD\nno-head".
 CUR_HEAD=$(git rev-parse --verify --quiet HEAD 2>/dev/null || echo "no-head")
+# branch — lets pipeline_read_state tell this line of work from a previous task
+# that left its state file in a reused worktree folder. Empty when detached.
+CUR_BRANCH=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 
 # Merge (preserve other keys in the entry like decisions[] for tests)
 NEW_STATE=$(echo "$STATE" | jq \
@@ -205,6 +205,7 @@ NEW_STATE=$(echo "$STATE" | jq \
   --arg first_head "$CUR_HEAD" \
   --arg hash "$STAGED_HASH" \
   --arg tree "$STAGED_TREE" \
+  --arg branch "$CUR_BRANCH" \
   '.[$key] as $prev
    | .[$key] = (($prev // {}) + {
        done_at: $done_at,
@@ -212,8 +213,10 @@ NEW_STATE=$(echo "$STATE" | jq \
                          then ($prev.first_marked_at // $done_at) else $done_at end),
        first_marked_head: $first_head,
        staged_hash: $hash}
-      + (if $tree != "" then {staged_tree: $tree} else {} end))
-   | (if $tree == "" then del(.[$key].staged_tree) else . end)')
+      + (if $tree != "" then {staged_tree: $tree} else {} end)
+      + (if $branch != "" then {branch: $branch} else {} end))
+   | (if $tree == "" then del(.[$key].staged_tree) else . end)
+   | (if $branch == "" then del(.[$key].branch) else . end)')
 
 echo "$NEW_STATE" > "$STATE_FILE"
 echo "✓ pipeline-mark-done $STEP — staged_hash=${STAGED_HASH:0:12}... at $NOW"
