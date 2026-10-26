@@ -108,7 +108,7 @@ cat > .claude/pipeline-state.json <<JSON
 JSON
 gate_run
 { [ "$GATE_RC" = "0" ] && [[ "$GATE_OUT" != *"BLOCKED"* ]]; } \
-  && pass "hash 全相符 → 放行" || fail "hash 全相符卻被擋（rc=$GATE_RC）: $GATE_OUT"
+  && pass "hash 全相符 → 放行" || fail "hash 全相符卻被擋（rc=${GATE_RC}）: $GATE_OUT"
 
 # 9 — 只有 staged_hash、沒有任何時間戳：既非 missing 也非 stale，曾能整個通過
 #      （fail-open）—— 手寫一份 state 就能清空整條 pipeline。

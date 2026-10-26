@@ -36,7 +36,7 @@ VERSION="$(jq -r '.version' "$WORKTREE/$REL/.claude-plugin/plugin.json")"
 CACHE="$HOME/.claude/plugins/cache/peter-claude-plugins/pre-commit-pipeline/$VERSION"
 
 say "將要執行的動作"
-say "  1. 把分支 $BRANCH（$WORKTREE）併進主 checkout $MAIN 的 main"
+say "  1. 把分支 ${BRANCH}（${WORKTREE}）併進主 checkout $MAIN 的 main"
 say "  2. rsync $MAIN/$REL/ → $CACHE/（Claude Code 讀的副本，版本取自 plugin.json）"
 say "  3. 印出兩處 pipeline-lib.sh 的 SHA256 確認一致"
 say "  4. 用主 checkout 的版本重跑 tests/gate-scenarios.sh"
@@ -44,7 +44,7 @@ say ""
 say "前置檢查"
 
 [ -d "$MAIN/.git" ] || die "找不到主 checkout：$MAIN"
-[ -d "$CACHE" ] || say "  · plugin cache 不存在（$CACHE）→ 第 2 步會略過，改用 /plugin 重裝"
+[ -d "$CACHE" ] || say "  · plugin cache 不存在（${CACHE}）→ 第 2 步會略過，改用 /plugin 重裝"
 
 if [ -n "$(git -C "$WORKTREE" status --porcelain)" ]; then
   git -C "$WORKTREE" status --short | sed 's/^/      /'
@@ -60,7 +60,7 @@ if [ -n "$(git -C "$MAIN" status --porcelain -- ':!.claude/worktrees')" ]; then
   die "主 checkout 有未提交的變更，先處理掉再跑這支"
 fi
 MAIN_BRANCH="$(git -C "$MAIN" rev-parse --abbrev-ref HEAD)"
-[ "$MAIN_BRANCH" = "main" ] || die "主 checkout 目前在 $MAIN_BRANCH，不是 main"
+[ "$MAIN_BRANCH" = "main" ] || die "主 checkout 目前在 ${MAIN_BRANCH}，不是 main"
 say "  · 主 checkout 乾淨且在 main ✓"
 
 say ""
@@ -104,7 +104,7 @@ if [ -d "$CACHE" ]; then
   CACHE_BAK="$(mktemp -d "${TMPDIR:-/tmp}/pipeline-cache-bak.XXXXXX")"
   rsync -a "$CACHE/" "$CACHE_BAK/"
   rsync -a --delete --exclude='.git' --exclude='.in_use' "$MAIN/$REL/" "$CACHE/"
-  say "  已同步（同步前的內容備份在 $CACHE_BAK）"
+  say "  已同步（同步前的內容備份在 ${CACHE_BAK}）"
 else
   say "  跳過（cache 不存在）"
 fi

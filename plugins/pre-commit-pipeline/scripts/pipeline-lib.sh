@@ -112,7 +112,7 @@ pipeline_read_state() {
     [ -n "$h" ] || continue
     why=""
     if [ -n "$b" ] && [ -n "$cur_branch" ] && [ "$b" != "$cur_branch" ]; then
-      why="蓋章時在分支 $b，現在是 $cur_branch"
+      why="蓋章時在分支 ${b}，現在是 $cur_branch"
     elif [ "$h" = "no-head" ] && [ "$cur_head" = "no-head" ]; then
       continue
     # The hex check keeps a hand-edited value from being read as a git option.

@@ -238,7 +238,7 @@ DRIFT=$(git diff --cached --numstat "$SIM_TREE" -- app.py)
 D_ADD=$(echo "$DRIFT" | awk '{print $1+0}'); D_DEL=$(echo "$DRIFT" | awk '{print $2+0}')
 { [ "$D_ADD" -lt 40 ] && [ "$D_DEL" -gt 200 ]; } \
   && pass "前置條件成立：simplify 之後新增 $D_ADD 行、刪除 $D_DEL 行" \
-  || fail "前置條件不成立（新增 $D_ADD／刪除 $D_DEL），這個情境沒測到東西"
+  || fail "前置條件不成立（新增 ${D_ADD}／刪除 ${D_DEL}），這個情境沒測到東西"
 gate_run commit
 [ "$GATE_RC" = "0" ] && pass "刪除為主的修正放行（加總側 $((D_ADD + D_DEL)) 行會超過上限）" \
   || fail "刪除被計入變動量：$(printf '%s' "$GATE_OUT" | head -6)"
@@ -305,7 +305,7 @@ HAS_TREE=$(jq -r 'if (.simplify | has("staged_tree")) then "yes" else "no" end' 
 NEW_TREE=$(jq -r '.simplify.staged_tree // ""' .claude/pipeline-state.json)
 { [ "$HAS_TREE" = "no" ] || [ "$NEW_TREE" != "$OLD_TREE" ]; } \
   && pass "write-tree 失敗時不會留下上一輪的 staged_tree" \
-  || fail "staged_tree 還停在舊值 $OLD_TREE，但 staged_hash 已經換了"
+  || fail "staged_tree 還停在舊值 ${OLD_TREE}，但 staged_hash 已經換了"
 
 echo ""
 echo "=== Q) 純文件的 commit 免三個章 ==="
@@ -315,7 +315,7 @@ new_repo docsonly-pass
 stage_files docs/guide.md docs/adr/0001-x.md
 guard_run pretooluse
 { [ "$G_RC" = "0" ] && printf '%s' "$G_OUT" | grep -q "docs-only"; } \
-  && pass "Q1 全 docs/*.md 無章 → 放行並印說明" || fail "Q1 被擋或沒印說明（rc=$G_RC）：$G_OUT"
+  && pass "Q1 全 docs/*.md 無章 → 放行並印說明" || fail "Q1 被擋或沒印說明（rc=${G_RC}）：$G_OUT"
 
 # Q2 — 純文件混一個 .ts → 照常擋
 new_repo docsonly-mixed
@@ -332,7 +332,7 @@ for f in CLAUDE.md plugins/p/skills/x/SKILL.md skills/verify-feature/reference.m
   stage_files "$f"
   guard_run pretooluse
   { [ "$G_RC" != "0" ] && printf '%s' "$G_OUT" | grep -qF "$f"; } \
-    && pass "Q3/4/9 指令類 $f → 擋且訊息指名" || fail "Q3/4/9 $f 沒擋或沒指名（rc=$G_RC）：$G_OUT"
+    && pass "Q3/4/9 指令類 $f → 擋且訊息指名" || fail "Q3/4/9 $f 沒擋或沒指名（rc=${G_RC}）：$G_OUT"
 done
 
 # Q5 — 舊 JSON 沒有 docs_only 鍵 → 不豁免、不報錯
@@ -360,7 +360,7 @@ stage_files docs/guide.md
 guard_run pretooluse; RC_PRE=$G_RC
 guard_run gitnative;  RC_GIT=$G_RC
 { [ "$RC_PRE" = "0" ] && [ "$RC_GIT" = "0" ]; } \
-  && pass "Q7 PreToolUse 與 git-native 兩條路徑都放行" || fail "Q7 兩條路徑不一致（pretooluse=$RC_PRE gitnative=$RC_GIT）"
+  && pass "Q7 PreToolUse 與 git-native 兩條路徑都放行" || fail "Q7 兩條路徑不一致（pretooluse=$RC_PRE gitnative=${RC_GIT}）"
 
 # Q8/Q15 — 根本不是文件形狀 → 擋。舊的 ^docs/ regex 會把 docs/ 底下的所有東西當文件，
 # 而 platform 的 docs/ 底下有 16 個 .ts、59 個 json（含驅動 evidence 規則的 config.yaml）；
@@ -386,7 +386,7 @@ jq '.docs_only.gates = []' "$PLUGIN/pipeline-steps.json" > steps-nogates.json
 rc=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; PIPELINE_STEPS_JSON="$PWD/steps-nogates.json" \
   pipeline_docs_only_exempt commit test >/dev/null 2>&1 ); echo $? )
 [ "$rc" != "0" ] && pass "Q11 docs_only.gates 不含 commit → 不豁免（接線是活的）" \
-  || fail "Q11 改了 gates 卻沒生效（rc=$rc）"
+  || fail "Q11 改了 gates 卻沒生效（rc=${rc}）"
 
 # Q12 — 今天的真實案例 (a)：~/.agents 只改 AGENTS.md / AGENTS-reference.md / CHANGELOG.md
 #       AGENTS*.md 是 agent 規則本身，該審 → 擋
@@ -436,7 +436,7 @@ stage_files docs/guide.md
 out=$(echo '{"tool_input":{"command":"git commit -m \"fix(docs): 錯字\""}}' \
   | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && rc=0 || rc=$?
 [ "$rc" = "0" ] && pass "S1 純文件豁免時 evidence 不會擋（fix(docs) 也不用補 regression）" \
-  || fail "S1 豁免沒有短路 evidence（rc=$rc）：$out"
+  || fail "S1 豁免沒有短路 evidence（rc=${rc}）：$out"
 
 # S2 — 非純文件 + 章齊全 + 壞掉的證據 → commit 擋下（evidence 確實在跑）
 new_repo evidence-commit
@@ -445,7 +445,7 @@ for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 guard_run pretooluse
 { [ "$G_RC" != "0" ] && printf '%s' "$G_OUT" | grep -q "evidence"; } \
-  && pass "S2 commit gate 會跑 evidence 並擋下壞證據" || fail "S2 evidence 沒跑（rc=$G_RC）：$G_OUT"
+  && pass "S2 commit gate 會跑 evidence 並擋下壞證據" || fail "S2 evidence 沒跑（rc=${G_RC}）：$G_OUT"
 
 # S3 — 同一份壞證據，evidence_gates 不列 commit → 放行。證明 evidence_gates 是活的資料：
 #      原本靠 ship gate 走到「不跑 evidence」這條分支，/ship gate 移除後改用改資料的方式驗。
@@ -453,7 +453,7 @@ jq '.evidence_gates = []' "$PLUGIN/pipeline-steps.json" > steps-noevidence.json
 rc=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; PIPELINE_STEPS_JSON="$PWD/steps-noevidence.json" \
   pipeline_enforce commit test >/dev/null 2>&1 ); echo $? )
 [ "$rc" = "0" ] && pass "S3 evidence_gates 不含 commit → 不跑 evidence（接線是活的）" \
-  || fail "S3 改了 evidence_gates 卻沒生效（rc=$rc）"
+  || fail "S3 改了 evidence_gates 卻沒生效（rc=${rc}）"
 
 # S4 — 刪掉 exclude_paths 這個鍵 → 不得有硬編 fallback 頂替（上一輪那份 fallback
 #      在 JSON 收窄後沒跟上，是「兩份清單各自漂移」的實例）
@@ -554,6 +554,12 @@ echo "=== R) 結構不變式：guard 不得自己組合判定順序 ==="
 BAD=$(grep -l -E 'pipeline_eval_gate|pipeline_check_evidence' "$PLUGIN"/hooks/*.sh 2>/dev/null || true)
 [ -z "$BAD" ] && pass "hooks/ 只透過 pipeline_enforce 執法" \
   || fail "這些 guard 繞過了單一入口：$(echo "$BAD" | tr '\n' ' ')"
+# macOS /bin/bash 3.2 在 UTF-8 locale 下把緊接的中文 byte 讀進變數名：$BRANCH 後面直接接全形括號，會變成
+# 找 BRANCH\xef，set -u 直接中止（2026-10-26 promote-plugin.sh 第一行就死）。測試平常跑在
+# C locale 下看不到，所以靜態檢查：$VAR 後面接非 ASCII 一律要寫成 ${VAR}。
+BAD=$(cd "$PLUGIN" && LC_ALL=C grep -rnE '(^|[^\\])\$[A-Za-z_][A-Za-z0-9_]*[^ -~[:space:]]' --include='*.sh' . || true)
+[ -z "$BAD" ] && pass "沒有 \$VAR 直接接中文的寫法（UTF-8 locale 下的 bash 3.2 會讀錯變數名）" \
+  || fail "這些行要改成 \${VAR}：$BAD"
 
 echo ""
 echo "=== U) 不存在的 gate／讀不到的設定 → 擋下（fail-closed）==="
@@ -571,22 +577,22 @@ enforce_run() {   # $1 = shell 選項, $2 = gate, $3 = steps json（空＝外掛
 for opts in "" "set -euo pipefail;"; do
   tag="${opts:-無 set -u}"
   enforce_run "$opts" commit
-  [ "$U_RC" = "0" ] && pass "U 前置條件：同一個入口走 commit 放行（$tag）" || fail "U 前置條件不成立（$tag）：$U_OUT"
+  [ "$U_RC" = "0" ] && pass "U 前置條件：同一個入口走 commit 放行（${tag}）" || fail "U 前置條件不成立（${tag}）：$U_OUT"
   enforce_run "$opts" ship
   { [ "$U_RC" = "1" ] && printf '%s' "$U_OUT" | grep -q "unknown gate 'ship'"; } \
-    && pass "U 未知 gate 擋下並指名（$tag）" || fail "U 未知 gate 沒被擋（$tag，rc=$U_RC）：$U_OUT"
+    && pass "U 未知 gate 擋下並指名（${tag}）" || fail "U 未知 gate 沒被擋（${tag}，rc=${U_RC}）：$U_OUT"
   enforce_run "$opts" commit "$PWD/steps-emptygate.json"
   { [ "$U_RC" = "1" ] && printf '%s' "$U_OUT" | grep -q "unknown gate 'commit'"; } \
-    && pass "U gates.commit 是空陣列 → 擋下（$tag）" || fail "U 空陣列沒被擋（$tag，rc=$U_RC）：$U_OUT"
+    && pass "U gates.commit 是空陣列 → 擋下（${tag}）" || fail "U 空陣列沒被擋（${tag}，rc=${U_RC}）：$U_OUT"
   enforce_run "$opts" commit "$PWD/steps-truncated.json"
   { [ "$U_RC" = "1" ] && printf '%s' "$U_OUT" | grep -q "cannot read gate steps"; } \
-    && pass "U 設定檔壞掉 → 擋下且說是讀不到設定、不是 gate 打錯（$tag）" \
-    || fail "U 壞設定的處理不對（$tag，rc=$U_RC）：$U_OUT"
+    && pass "U 設定檔壞掉 → 擋下且說是讀不到設定、不是 gate 打錯（${tag}）" \
+    || fail "U 壞設定的處理不對（${tag}，rc=${U_RC}）：$U_OUT"
 done
 # 使用者看得到的症狀在 hook 層：PreToolUse 只有 exit 2 才擋。壞設定修正前是 exit 1（放行）。
 out=$(echo '{"tool_input":{"command":"git commit -m \"feat: x\""}}' \
   | PIPELINE_STEPS_JSON="$PWD/steps-truncated.json" bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && rc=0 || rc=$?
-[ "$rc" = "2" ] && pass "U PreToolUse 拿到壞設定 → exit 2 擋下" || fail "U PreToolUse 沒擋（rc=$rc）：$out"
+[ "$rc" = "2" ] && pass "U PreToolUse 拿到壞設定 → exit 2 擋下" || fail "U PreToolUse 沒擋（rc=${rc}）：$out"
 
 echo ""
 echo "=== V) hook 行程的 cwd 不是工具實際的 cwd（worktree session，2026-09-30 兩個 PR 被誤擋）==="
@@ -602,14 +608,14 @@ guard_from_primary() {   # $1 = payload JSON
   ( cd "$PRIMARY" && printf '%s' "$1" | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1 )
 }
 out=$(guard_from_primary "{\"cwd\":\"$WT\",\"tool_input\":{\"command\":\"git commit -m \\\"feat: x\\\"\"}}") && rc=0 || rc=$?
-[ "$rc" = "0" ] && pass "V1 依 payload 的 cwd 判定 worktree → 放行" || fail "V1 仍評估了 hook 行程所在的 repo（rc=$rc）：$out"
+[ "$rc" = "0" ] && pass "V1 依 payload 的 cwd 判定 worktree → 放行" || fail "V1 仍評估了 hook 行程所在的 repo（rc=${rc}）：$out"
 out=$( ( export HOME="$WORK"; guard_from_primary '{"tool_input":{"command":"cd ~/cwd-worktree && git commit -m \"feat: x\""}}' ) ) && rc=0 || rc=$?
-[ "$rc" = "0" ] && pass "V2 cd ~/<repo> 會展開 ~ → 放行" || fail "V2 ~ 沒展開（rc=$rc）：$out"
+[ "$rc" = "0" ] && pass "V2 cd ~/<repo> 會展開 ~ → 放行" || fail "V2 ~ 沒展開（rc=${rc}）：$out"
 # 反向：payload cwd 指向沒蓋章的 repo，一樣要擋（不能因為換了判定位置就放行）
 cd "$WT" && git reset -q && echo "x" >> app.py && git add app.py
 rm -f .claude/pipeline-state.json
 out=$(guard_from_primary "{\"cwd\":\"$WT\",\"tool_input\":{\"command\":\"git commit -m \\\"feat: x\\\"\"}}") && rc=0 || rc=$?
-[ "$rc" = "2" ] && pass "V3 payload cwd 的 repo 沒蓋章 → 擋下" || fail "V3 沒蓋章卻放行（rc=$rc）：$out"
+[ "$rc" = "2" ] && pass "V3 payload cwd 的 repo 沒蓋章 → 擋下" || fail "V3 沒蓋章卻放行（rc=${rc}）：$out"
 
 echo ""
 echo "=== W) 狀態檔是別條工作線留下的 → 整份視為過期（桌面 app 重用 worktree 資料夾，2026-10-24／10-26）==="
@@ -641,7 +647,7 @@ add_lines app.py 3 NEW
 gate_run commit
 { [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
   && printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
-  && pass "W1 舊章不算數，照「沒有 marker」擋下並說明原因" || fail "W1 gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+  && pass "W1 舊章不算數，照「沒有 marker」擋下並說明原因" || fail "W1 gate 輸出不對（rc=${GATE_RC}）：$GATE_OUT"
 [ "$(bash "$PLUGIN/scripts/read-marker.sh" tests 2>/dev/null)" = "null" ] \
   && pass "W1 read-marker 也看不到舊 tests" || fail "W1 read-marker 仍回傳舊 tests"
 for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null 2>&1; done
@@ -671,7 +677,7 @@ add_lines app.py 3 NEW
 gate_run commit
 { [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
   && printf '%s' "$GATE_OUT" | grep -q "不在目前分支的歷史上"; } \
-  && pass "W1b 沒有 branch 欄位時，蓋章 HEAD 不是祖先 → 過期" || fail "W1b gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+  && pass "W1b 沒有 branch 欄位時，蓋章 HEAD 不是祖先 → 過期" || fail "W1b gate 輸出不對（rc=${GATE_RC}）：$GATE_OUT"
 
 # W2 — 同一條線前進：蓋章後另外 commit 了別的檔案，蓋章的 HEAD 仍是祖先 → 章照舊有效
 new_repo stale-ancestor
@@ -685,7 +691,7 @@ PIPELINE_SKIP=1 git commit -q --no-verify -o other.txt -m "WIP: 另一個檔"
   && pass "W2 前置條件：HEAD 已前進、app.py 仍在 staged" || fail "W2 前置條件不成立"
 gate_run commit
 { [ "$GATE_RC" = "0" ] && ! printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
-  && pass "W2 蓋章的 HEAD 是祖先 → 章照舊有效、放行" || fail "W2 被當成過期（rc=$GATE_RC）：$GATE_OUT"
+  && pass "W2 蓋章的 HEAD 是祖先 → 章照舊有效、放行" || fail "W2 被當成過期（rc=${GATE_RC}）：$GATE_OUT"
 
 # W3 — first_marked_head 指向不存在的 commit → 過期
 new_repo stale-missing-commit
@@ -696,7 +702,7 @@ jq --arg h "$FAKE_HEAD" 'with_entries(.value.first_marked_head = $h)' .claude/pi
 gate_run commit
 { [ "$GATE_RC" != "0" ] && printf '%s' "$GATE_OUT" | grep -q "Missing markers" \
   && printf '%s' "$GATE_OUT" | grep -q "忽略過期"; } \
-  && pass "W3 不存在的 commit → 視為過期、照沒有 marker 擋下" || fail "W3 gate 輸出不對（rc=$GATE_RC）：$GATE_OUT"
+  && pass "W3 不存在的 commit → 視為過期、照沒有 marker 擋下" || fail "W3 gate 輸出不對（rc=${GATE_RC}）：$GATE_OUT"
 bash "$MARK" simplify >/dev/null 2>&1
 [ "$(jq -c 'keys' .claude/pipeline-state.json)" = '["simplify"]' ] \
   && pass "W3 寫入時覆蓋：只剩新蓋的 simplify" || fail "W3 舊鍵沒被丟掉：$(jq -c 'keys' .claude/pipeline-state.json)"
@@ -715,6 +721,6 @@ if [ "$FAILED" -eq 0 ]; then
   rm -rf "$WORK"
   exit 0
 else
-  echo "=== 有 $FAILED 項失敗 ✗（工作目錄保留：$WORK）==="
+  echo "=== 有 $FAILED 項失敗 ✗（工作目錄保留：${WORK}）==="
   exit 1
 fi

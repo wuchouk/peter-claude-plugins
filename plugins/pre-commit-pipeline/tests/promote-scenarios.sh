@@ -46,7 +46,7 @@ run_promote() { PROMOTE_ASSUME_YES=1 bash "$PROMOTE" </dev/null 2>&1; }
 echo "=== P1) 正常路徑 → 併入、同步、sentinel 被清掉 ==="
 new_sandbox happy
 out=$(run_promote); rc=$?
-[ "$rc" = "0" ] && pass "exit 0" || fail "exit $rc：$(printf '%s' "$out" | tail -5)"
+[ "$rc" = "0" ] && pass "exit 0" || fail "exit ${rc}：$(printf '%s' "$out" | tail -5)"
 main_has_change && pass "主 checkout 拿到 worktree 的 commit" || fail "commit 沒併進去"
 cache_untouched && fail "cache 沒被同步（sentinel 還在）" || pass "cache 已被同步"
 printf '%s' "$out" | grep -q "上線完成" && pass "印出上線完成" || fail "沒有完成訊息"
@@ -112,7 +112,7 @@ echo "=== P8) cache 不存在 → 略過同步但不失敗 ==="
 new_sandbox no-cache
 rm -rf "$CACHE"
 out=$(run_promote); rc=$?
-[ "$rc" = "0" ] && pass "exit 0" || fail "exit $rc：$(printf '%s' "$out" | tail -5)"
+[ "$rc" = "0" ] && pass "exit 0" || fail "exit ${rc}：$(printf '%s' "$out" | tail -5)"
 main_has_change && pass "仍然併入主 checkout" || fail "沒併入"
 printf '%s' "$out" | grep -q "跳過" && pass "說明已略過 cache 同步" || fail "沒說明略過"
 
@@ -130,6 +130,6 @@ if [ "$FAILED" -eq 0 ]; then
   rm -rf "$WORK"
   exit 0
 else
-  echo "=== 有 $FAILED 項失敗 ✗（工作目錄保留：$WORK）==="
+  echo "=== 有 $FAILED 項失敗 ✗（工作目錄保留：${WORK}）==="
   exit 1
 fi
