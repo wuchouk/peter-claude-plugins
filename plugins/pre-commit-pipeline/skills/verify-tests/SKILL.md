@@ -175,7 +175,7 @@ Marker payload 範例（在既有欄位之外新增）：
 
 ## Step 7 — 回報
 
-跟使用者確認 tests marker 寫好。commit gate 另外還要 simplify、review 的 marker（清單以 `pipeline-steps.json` 的 `gates.commit` 為準），而且 staged diff 之後再變就要重蓋——回報時照實說還缺哪些，不要說「下個 commit 不會被擋」。
+跟使用者確認 tests marker 寫好。commit gate 另外還要 simplify、review、security 的 marker（清單以 `pipeline-steps.json` 的 `gates.commit` 為準），而且 staged diff 之後再變就要重蓋——回報時照實說還缺哪些，不要說「下個 commit 不會被擋」。
 
 ---
 

@@ -5,11 +5,13 @@
   "_comment_drift": "round_drift caps how much content a round-bound step never saw: added lines between its staged_tree and the current staged content. limit = min(max(floor_lines, ratio_percent% of the staged diff), max_lines). Calibrated 2026-09-20 on real sessions: observed review-phase edits had a median of ~29 lines and a p90 of ~136, and the one 390-line case is exactly what should force a simplify re-run.",
   "_comment_exclude": "exclude_paths are git pathspecs left out of both drift numbers, for files a house rule says to update in the same commit as the code (the TODO ledger, the verification docs) — counting them would let the ledger itself force a simplify re-run. Keep it narrow: a blanket *.md was the first version and it blinded the gate to repos whose product IS markdown (this one: SKILL.md, plugin READMEs).",
   "gates": {
-    "commit": ["simplify", "review", "tests"]
+    "commit": ["simplify", "review", "security", "tests"]
   },
   "aliases": {
     "simplify": "simplify",
     "review": "review",
+    "security": "security",
+    "security-review": "security",
     "tests": "tests",
     "verify-tests": "tests",
     "document-release": "document_release",
@@ -20,6 +22,7 @@
   "help": {
     "simplify": "/simplify, then: {MARK} simplify",
     "review": "/review, then:   {MARK} review",
+    "security": "/security-review (Codex: gstack cso --diff), then: {MARK} security",
     "tests": "/verify-tests (writes its own marker)"
   },
   "binding": {

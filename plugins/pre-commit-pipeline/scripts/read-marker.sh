@@ -3,7 +3,7 @@
 # Usage:
 #   read-marker.sh <step>          → 整個 entry (JSON) 或 "null"
 #   read-marker.sh <step> <field>  → 單一 field 值或 "null"
-# step: simplify | review | tests | document_release
+# step: simplify | review | security | tests | document_release
 set -euo pipefail
 
 STEP="${1:-}"

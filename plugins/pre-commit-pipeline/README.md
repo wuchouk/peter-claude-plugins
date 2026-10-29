@@ -4,7 +4,7 @@ Commit 守門員 plugin。用 hook 機制強制驗證以下 skill 在 commit 前
 
 | Hook 觸發點 | 檢查的 marker |
 |------------|---------------|
-| `git commit`（PreToolUse Bash，Claude only） | `simplify`、`review`、`verify-tests` |
+| `git commit`（PreToolUse Bash，Claude only） | `simplify`、`review`、`security`、`verify-tests` |
 | `git commit`（**git-native, 所有 agent**） | 同上（見下方 git-native 層） |
 
 Hook 失敗會 block 並透過 stderr 告訴你該跑哪個 skill。補跑 + 用 `pipeline-mark-done` helper 寫 marker 後即可放行。
@@ -32,11 +32,11 @@ PreToolUse hook 只在 Claude Code 內生效；Codex/Fugu/Conductor 不會跑它
 
 ## 步驟順序與綁定規則
 
-`pipeline-steps.json` 的 `gates` 陣列順序**就是**步驟順序（simplify → review → tests），`binding` 決定每個步驟的章要用哪種方式對上目前的 staged 內容：
+`pipeline-steps.json` 的 `gates` 陣列順序**就是**步驟順序（simplify → review → security → tests；`security` 是 Claude Code 內建 `/security-review` 對 diff 的獨立一道，Codex 用 gstack `cso --diff`，2026-10-28 加入），`binding` 決定每個步驟的章要用哪種方式對上目前的 staged 內容：
 
 | binding | 意思 | 誰是這種 |
 |---------|------|---------|
-| `content`（預設，沒列到的一律是這種） | 章的 `staged_hash` 必須**等於**目前 staged hash | review、tests |
+| `content`（預設，沒列到的一律是這種） | 章的 `staged_hash` 必須**等於**目前 staged hash | review、security、tests |
 | `round` | 上面那條成立就算數；否則只要是**同一輪**做的、**後面**有綁內容的步驟替最終內容背書、且它沒看過的變動量在上限內，也算數 | simplify |
 
 ### 為什麼需要 round
@@ -89,7 +89,7 @@ simplify 後面、而且它的章對得上最終 hash，就代表最終內容至
 
 ### pre-commit formatter（lint-staged／prettier）
 
-commit 當下 formatter 改寫 staged 檔案 → hash 變 → **review 與 tests 的章過期並擋下**，和改動前
+commit 當下 formatter 改寫 staged 檔案 → hash 變 → **review、security 與 tests 的章過期並擋下**，和改動前
 一樣，緩解方式仍是 `pipeline-mark-done.sh` 蓋章前先跑一次同一個 formatter。
 
 注意 simplify 在這個情境下**也會被擋**，而且不是因為它自己過期：它的背書人（review）同時失效，
@@ -262,6 +262,7 @@ claude plugins install pre-commit-pipeline@peter-claude-plugins
 {
   "simplify":         { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "..." },
   "review":           { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "..." },
+  "security":         { "done_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "..." },
   "tests":            { "verified_at": "...", "first_marked_at": "...", "first_marked_head": "...", "branch": "...", "staged_hash": "...", "staged_tree": "...",
                         "decisions": [...], "evidence_required": ["render"], "evidence": {...}, "regression": {...} }
 }
@@ -296,11 +297,11 @@ claude plugins install pre-commit-pipeline@peter-claude-plugins
 只看第 2 條抓不到事故本身的形狀：章是在 commit **之前**蓋的，只有一個 commit 的分支留下的 `first_marked_head`
 就是它的分岔點，之後從 main 開的每條新分支都包含它。第 1 條補這個洞；第 2 條則涵蓋還沒有 `branch` 欄位的舊 marker。
 
-作廢的意思是「當作沒有任何 marker」：gate 照常列出三個缺少的步驟，並多印一行說明為什麼忽略舊檔；
+作廢的意思是「當作沒有任何 marker」：gate 照常列出缺少的步驟，並多印一行說明為什麼忽略舊檔；
 不讀它的 evidence／regression。讀取路徑不刪檔，下一次 `pipeline-mark-done.sh` 寫入時從 `{}` 重建、覆蓋掉舊內容。
 JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
 
-代價：rebase、`git reset` 掉蓋章時的 commit、或把分支改名，也會讓章作廢，要重跑一次三個步驟。方向只會更嚴，不會多放行。
+代價：rebase、`git reset` 掉蓋章時的 commit、或把分支改名，也會讓章作廢，要重跑一次全部步驟。方向只會更嚴，不會多放行。
 
 ## 工作流程
 
@@ -308,11 +309,12 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
 1. 改 code → git add
 2. /simplify           → pipeline-mark-done simplify
 3. /review             → pipeline-mark-done review
-4. /verify-tests       → skill 自帶寫 marker
-5. git commit          → pre-commit-guard 放行 ✓
+4. /security-review    → pipeline-mark-done security
+5. /verify-tests       → skill 自帶寫 marker
+6. git commit          → pre-commit-guard 放行 ✓
 ```
 
-第 3 步的 review 如果改了東西（正常情況），**不需要回頭重跑 simplify**：review 與 tests 的章對得上最終內容，simplify 走 `round` 判定即可。只有在 simplify 之後的新增超過 `round_drift` 的上限時才會要求重跑，訊息會印出實際數字與上限。
+第 3 步的 review 如果改了東西（正常情況），**不需要回頭重跑 simplify**：review、security 與 tests 的章對得上最終內容，simplify 走 `round` 判定即可。第 4 步的 security 若改了東西，review 的 content 章會過期，要依序重蓋 review → security → tests。只有在 simplify 之後的新增超過 `round_drift` 的上限時才會要求重跑，訊息會印出實際數字與上限。
 
 中間存檔：git 層用 `PIPELINE_SKIP=1 git commit -m "..."` 跳過（husky repo 的 `pre-commit` 階段讀不到訊息，故不能再靠 `WIP:` 前綴）；Claude 內建 PreToolUse hook 仍認 `WIP:`/`backup:` 前綴與 `PIPELINE_SKIP=1`。
 
@@ -385,9 +387,9 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | T4–T5 | `Claude.md` 大小寫變體／`.cursor/rules`、`prompts/`、`.github/instructions` | 都算指令類 |
 | R | `hooks/` 直接呼叫 `pipeline_eval_gate`／`pipeline_check_evidence` | 變紅（不得繞過單一入口） |
 | U | 不存在的 gate 名稱／`gates.commit` 是空陣列／`pipeline-steps.json` 讀不到（有／沒有 `set -u`，外加真的 PreToolUse hook） | 擋下並說明原因，hook 以 exit 2 結束（修正前三種都會放行） |
-| K | 三個章同秒連打 | 放行（5 秒規則已移除） |
+| K | 四個章同秒連打 | 放行（5 秒規則已移除） |
 | L | `staged_tree` 指向已不存在的物件 | 擋下（算不出變動量就退回嚴格，不 fail open） |
-| W1 | 舊分支（一個 commit）的狀態檔帶著不存在的截圖與 regression，切到新分支 | 照「沒有 marker」擋下並說明；重跑三步後放行，真實 commit 通過，舊欄位消失 |
+| W1 | 舊分支（一個 commit）的狀態檔帶著不存在的截圖與 regression，切到新分支 | 照「沒有 marker」擋下並說明；重跑全部步驟後放行，真實 commit 通過，舊欄位消失 |
 | W1b | 沒有 `branch` 欄位的舊 marker，蓋章 HEAD 在另一條分支上 | 過期 |
 | W2 | 蓋章後同一條分支又 commit 了別的檔案 | 章照舊有效、放行 |
 | W3 | `first_marked_head` 指向不存在的 commit | 過期；下一次寫入只留新章 |

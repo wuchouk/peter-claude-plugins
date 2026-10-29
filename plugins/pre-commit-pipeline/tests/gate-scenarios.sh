@@ -78,6 +78,7 @@ bash "$MARK" simplify >/dev/null            # simplify 蓋在 A
 add_lines app.py 8 B                        # review 指出問題後的修正 → 版本 B
 bash "$MARK" review >/dev/null              # review + tests 蓋在 B
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 SIM_H=$(jq -r '.simplify.staged_hash' .claude/pipeline-state.json)
 REV_H=$(jq -r '.review.staged_hash' .claude/pipeline-state.json)
 [ "$SIM_H" != "$REV_H" ] && pass "前置條件成立：simplify 與 review 的 hash 確實不同" \
@@ -95,6 +96,7 @@ bash "$MARK" review >/dev/null              # review 蓋在 A
 add_lines app.py 8 B
 bash "$MARK" simplify >/dev/null            # simplify + tests 蓋在 B
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下" || fail "gate 放行了（review 沒看過最終內容）"
 printf '%s' "$GATE_OUT" | grep -q "review" && pass "訊息指出是 review 要重跑" || fail "訊息沒指出 review：$GATE_OUT"
 bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
@@ -106,8 +108,21 @@ new_repo no-simplify
 add_lines app.py 10 A
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下" || fail "gate 放行了"
 printf '%s' "$GATE_OUT" | grep -q "simplify" && pass "訊息列出缺少的 simplify" || fail "訊息沒提 simplify：$GATE_OUT"
+
+echo ""
+echo "=== C2) 沒蓋 security → 擋下且指名 /security-review；用別名 security-review 蓋章後放行 ==="
+new_repo no-security
+add_lines app.py 10 A
+bash "$MARK" simplify >/dev/null
+bash "$MARK" review >/dev/null
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "C2 缺 security 章 → 擋下" || fail "C2 缺 security 卻放行"
+printf '%s' "$GATE_OUT" | grep -q "security-review" && pass "C2 訊息指名 /security-review" || fail "C2 訊息沒指名 security-review：$GATE_OUT"
+bash "$MARK" security-review >/dev/null
+{ gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "C2 用別名 security-review 蓋章後放行" || fail "C2 蓋章後仍被擋：$GATE_OUT"
 
 echo ""
 echo "=== D) HEAD 已換（章屬於上一輪）→ 擋下 ==="
@@ -118,6 +133,7 @@ PIPELINE_SKIP=1 git commit -qm "WIP: 上一輪" --no-verify   # HEAD 前進
 add_lines app.py 8 B
 bash "$MARK" review >/dev/null               # review + tests 蓋在 HEAD1 / 版本 B
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下（跨輪的 simplify 章不算數）" || fail "gate 放行了：跨輪的章被採信"
 printf '%s' "$GATE_OUT" | grep -q "simplify" && pass "訊息要求重跑 simplify" || fail "訊息沒提 simplify：$GATE_OUT"
 
@@ -131,6 +147,7 @@ cat > .claude/pipeline-state.json <<JSON
 {
   "simplify": {"done_at": "$NOW", "staged_hash": "$H"},
   "review":   {"done_at": "$NOW", "staged_hash": "$H"},
+  "security": {"done_at": "$NOW", "staged_hash": "$H"},
   "tests":    {"verified_at": "$NOW", "staged_hash": "$H"}
 }
 JSON
@@ -150,6 +167,7 @@ bash "$MARK" simplify >/dev/null
 add_lines app.py 400 B                       # 遠超過絕對上限
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下" || fail "gate 放行了 400 行未經 simplify 的內容"
 printf '%s' "$GATE_OUT" | grep -qE '[0-9]+ 行' && pass "訊息印出實際行數與上限" || fail "訊息沒有數字：$GATE_OUT"
 
@@ -161,6 +179,7 @@ bash "$MARK" simplify >/dev/null
 add_lines app.py 5 B
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 OLD=$(date -u -r $(( $(date +%s) - 90000 )) +"%Y-%m-%dT%H:%M:%SZ")
 jq --arg o "$OLD" '.simplify.done_at = $o | .simplify.first_marked_at = $o' \
   .claude/pipeline-state.json > .claude/s.tmp && mv .claude/s.tmp .claude/pipeline-state.json
@@ -195,6 +214,7 @@ add_lines docs/notes.md 300 D                # 遠超過上限，但在 exclude_
 add_lines TODOS.md 50 T                      # 帳本同樣不計（house rule 要求同 commit 更新）
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "exclude_paths 內的變動不計入" || fail "排除路徑被計入了：$(printf "%s" "$GATE_OUT" | head -6)"
 
 # 反面：沒有列在 exclude_paths 裡的 .md 是產品內容，必須計入。第一版把 `*.md` 整批
@@ -206,17 +226,18 @@ bash "$MARK" simplify >/dev/null
 add_lines SKILL.md 300 S
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 gate_run commit
 { { gate_run commit; [ "$GATE_RC" != "0" ]; } && printf '%s' "$GATE_OUT" | grep -q "simplify"; } \
   && pass "沒被排除的 .md（產品內容）計入變動量並擋下" || fail "產品型 .md 沒被計入：$GATE_OUT"
 
 echo ""
-echo "=== K) 三個章同秒連打 → 放行（5 秒批次規則已移除）==="
+echo "=== K) 四個章同秒連打 → 放行（5 秒批次規則已移除）==="
 new_repo batch
 add_lines app.py 10 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
-SPREAD=$(jq -r '[.simplify.first_marked_at, .review.first_marked_at, .tests.first_marked_at] | unique | length' .claude/pipeline-state.json)
-[ "$SPREAD" = "1" ] && pass "前置條件成立：三個章落在同一秒" || echo "  · 三個章不在同一秒（機器較慢），情境仍有效"
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+SPREAD=$(jq -r '[.simplify.first_marked_at, .review.first_marked_at, .security.first_marked_at, .tests.first_marked_at] | unique | length' .claude/pipeline-state.json)
+[ "$SPREAD" = "1" ] && pass "前置條件成立：四個章落在同一秒" || echo "  · 四個章不在同一秒（機器較慢），情境仍有效"
 { gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "gate 放行" || fail "同秒連打仍被擋：$(printf "%s" "$GATE_OUT" | head -6)"
 
 echo ""
@@ -232,6 +253,7 @@ head -55 app.py > app.tmp && mv app.tmp app.py
 add_lines app.py 5 B
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 # 先確認這個情境真的長成「新增側小、刪除側大」，否則它測不到要測的東西
 SIM_TREE=$(jq -r '.simplify.staged_tree' .claude/pipeline-state.json)
 DRIFT=$(git diff --cached --numstat "$SIM_TREE" -- app.py)
@@ -251,6 +273,7 @@ bash "$MARK" simplify >/dev/null
 add_lines app.py 5 B
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 { gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "前置條件成立：tree 還在時放行" || fail "前置條件不成立"
 jq '.simplify.staged_tree = "0000000000000000000000000000000000000000"' \
   .claude/pipeline-state.json > .claude/s.tmp && mv .claude/s.tmp .claude/pipeline-state.json
@@ -267,6 +290,7 @@ bash "$MARK" simplify >/dev/null
 add_lines app.py 5 B
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 for bad in '[]' '"docs/**"' '{}'; do
   jq --argjson v "$bad" '.round_drift.exclude_paths = $v' "$PLUGIN/pipeline-steps.json" > steps-edge.json
   out=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; PIPELINE_STEPS_JSON="$PWD/steps-edge.json" \
@@ -411,6 +435,7 @@ mkdir -p docs/tools
 add_lines docs/tools/gen.ts 300 D
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 gate_run commit
 [ "$GATE_RC" != "0" ] && pass "Q14 simplify 後改 300 行 docs/*.ts → 計入變動量並擋下" \
   || fail "Q14 docs/ 底下的程式碼沒計入變動量"
@@ -429,7 +454,7 @@ break_evidence() {   # 讓 .tests 指向一個不存在的證據檔
 # S1 — 純文件 + 壞掉的證據 + fix(docs) 訊息 → 仍然放行（豁免有短路 evidence）
 new_repo evidence-exempt
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 git reset -q HEAD app.py && git checkout -q -- app.py 2>/dev/null || true
 stage_files docs/guide.md
@@ -441,7 +466,7 @@ out=$(echo '{"tool_input":{"command":"git commit -m \"fix(docs): 錯字\""}}' \
 # S2 — 非純文件 + 章齊全 + 壞掉的證據 → commit 擋下（evidence 確實在跑）
 new_repo evidence-commit
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 guard_run pretooluse
 { [ "$G_RC" != "0" ] && printf '%s' "$G_OUT" | grep -q "evidence"; } \
@@ -464,6 +489,7 @@ mkdir -p docs
 add_lines docs/notes.md 300 D
 bash "$MARK" review >/dev/null
 bash "$MARK" verify-tests >/dev/null
+bash "$MARK" security >/dev/null
 jq 'del(.round_drift.exclude_paths)' "$PLUGIN/pipeline-steps.json" > steps-nokey.json
 rc=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; PIPELINE_STEPS_JSON="$PWD/steps-nokey.json" \
   pipeline_eval_gate commit test >/dev/null 2>&1 ); echo $? )
@@ -478,7 +504,7 @@ guard_run pretooluse
 # S6 — evidence_gates 壞掉時要往「多檢查」倒，不能靜默關閉 evidence
 new_repo evidence-badcfg
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 for bad in '{}' '"commit"' 'null'; do
   jq --argjson v "$bad" '.evidence_gates = $v' "$PLUGIN/pipeline-steps.json" > steps-badev.json
@@ -567,7 +593,7 @@ echo "=== U) 不存在的 gate／讀不到的設定 → 擋下（fail-closed）=
 # required 陣列上以 exit 1 結束（PreToolUse 只認 exit 2，等於放行），沒開 set -u 則直接 return 0。
 new_repo unknown-gate
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 jq '.gates.commit = []' "$PLUGIN/pipeline-steps.json" > steps-emptygate.json
 printf '{"gates": {"commit": ["simplify"' > steps-truncated.json
 enforce_run() {   # $1 = shell 選項, $2 = gate, $3 = steps json（空＝外掛本身那份）
@@ -603,7 +629,7 @@ PRIMARY="$PWD"
 new_repo cwd-worktree
 WT="$PWD"
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 guard_from_primary() {   # $1 = payload JSON
   ( cd "$PRIMARY" && printf '%s' "$1" | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1 )
 }
@@ -632,7 +658,7 @@ new_repo stale-branch
 BASE_BRANCH=$(git symbolic-ref --short HEAD)
 git checkout -qb old-work
 add_lines app.py 5 OLD
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 jq '.tests.regression = {"test": "tests/old.spec.ts"}' .claude/pipeline-state.json > .claude/s.tmp \
   && mv .claude/s.tmp .claude/pipeline-state.json
@@ -650,14 +676,14 @@ gate_run commit
   && pass "W1 舊章不算數，照「沒有 marker」擋下並說明原因" || fail "W1 gate 輸出不對（rc=${GATE_RC}）：$GATE_OUT"
 [ "$(bash "$PLUGIN/scripts/read-marker.sh" tests 2>/dev/null)" = "null" ] \
   && pass "W1 read-marker 也看不到舊 tests" || fail "W1 read-marker 仍回傳舊 tests"
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null 2>&1; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null 2>&1; done
 jq -e '(.tests.evidence // null) == null and (.tests.regression // null) == null' .claude/pipeline-state.json >/dev/null \
   && pass "W1 下一次寫入重建狀態檔，舊 evidence／regression 消失" || fail "W1 寫入後舊欄位還在：$(cat .claude/pipeline-state.json)"
 enforce_run "feat: new"
 [ "$E_RC" = "0" ] && pass "W1 重跑三步後放行（不被舊截圖擋）" || fail "W1 仍被擋：$E_OUT"
 bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
 git add .gitignore
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null 2>&1; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null 2>&1; done
 if git commit -qm "feat: new" 2>/dev/null; then pass "W1 真實 git commit 通過"; else fail "W1 真實 git commit 被擋"; fi
 
 # W1b — 舊格式（沒有 branch 欄位）且蓋章 HEAD 在另一條分支上 → 靠祖先關係判定過期
@@ -667,7 +693,7 @@ git checkout -qb old-work
 add_lines app.py 5 OLD
 PIPELINE_SKIP=1 git commit -qm "feat: old 1" --no-verify
 add_lines app.py 3 OLD2
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 break_evidence
 jq 'with_entries(.value |= del(.branch))' .claude/pipeline-state.json > .claude/s.tmp \
   && mv .claude/s.tmp .claude/pipeline-state.json
@@ -683,7 +709,7 @@ gate_run commit
 new_repo stale-ancestor
 echo base > other.txt && git add other.txt && PIPELINE_SKIP=1 git commit -qm "other" --no-verify
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 MARKED_HEAD=$(git rev-parse HEAD)
 echo more >> other.txt
 PIPELINE_SKIP=1 git commit -q --no-verify -o other.txt -m "WIP: 另一個檔"
@@ -696,7 +722,7 @@ gate_run commit
 # W3 — first_marked_head 指向不存在的 commit → 過期
 new_repo stale-missing-commit
 add_lines app.py 5 A
-for s in simplify review verify-tests; do bash "$MARK" "$s" >/dev/null; done
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 jq --arg h "$FAKE_HEAD" 'with_entries(.value.first_marked_head = $h)' .claude/pipeline-state.json > .claude/s.tmp \
   && mv .claude/s.tmp .claude/pipeline-state.json
 gate_run commit

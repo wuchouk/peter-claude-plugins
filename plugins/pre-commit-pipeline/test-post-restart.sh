@@ -37,11 +37,12 @@ rc=$(echo '{"tool_input":{"command":"git commit -m \"feat: x\""}}' | bash "$COMM
 [ "$rc" = "2" ] && pass "no marker blocks" || fail "expected exit 2, got $rc"
 
 echo ""
-echo "=== Test 3: 3 marker 齊全 → 放行 ==="
+echo "=== Test 3: 4 marker 齊全 → 放行 ==="
 # 同秒連打是「工作做完後把章補齊」的正常形狀，不再視為造假（README 有專節）。
 bash "$MARK" simplify > /dev/null
 bash "$MARK" review > /dev/null
 bash "$MARK" verify-tests > /dev/null
+bash "$MARK" security > /dev/null
 rc=$(echo '{"tool_input":{"command":"git commit -m \"feat: x\""}}' | bash "$COMMIT_HOOK" 2>/dev/null ; echo "$?")
 [ "$rc" = "0" ] && pass "complete markers pass" || fail "expected exit 0, got $rc"
 
@@ -53,12 +54,13 @@ rc=$(echo '{"tool_input":{"command":"git commit -m \"feat: x\""}}' | bash "$COMM
 [ "$rc" = "2" ] && pass "stale hash invalidates" || fail "expected exit 2, got $rc"
 
 echo ""
-echo "=== Test 5: 對新內容重蓋 3 marker → 放行 ==="
+echo "=== Test 5: 對新內容重蓋 4 marker → 放行 ==="
 # Test 4 讓章過期；對目前內容重蓋後要能再次放行。
 # （原本的 Test 5/6 測 /ship gate，2026-09-23 隨 pre-ship-guard.sh 一起移除。）
 bash "$MARK" simplify > /dev/null
 bash "$MARK" review > /dev/null
 bash "$MARK" verify-tests > /dev/null
+bash "$MARK" security > /dev/null
 rc=$(echo '{"tool_input":{"command":"git commit -m \"chore: bump version\""}}' | bash "$COMMIT_HOOK" 2>/dev/null ; echo "$?")
 [ "$rc" = "0" ] && pass "re-marked commit passes" || fail "expected exit 0, got $rc"
 
@@ -97,12 +99,13 @@ gate_run() {
   GATE_OUT=$(echo '{"tool_input":{"command":"git commit -m \"feat: x\""}}' | bash "$COMMIT_HOOK" 2>&1) && GATE_RC=0 || GATE_RC=$?
 }
 
-# 8 — 三個章的 hash 都對得上目前 staged 內容 → 放行。只有 done_at + staged_hash，
+# 8 — 四個章的 hash 都對得上目前 staged 內容 → 放行。只有 done_at + staged_hash，
 #     沒有 first_marked_*：gate 不再讀時間戳以外的欄位，這就是判定需要的全部。
 cat > .claude/pipeline-state.json <<JSON
 {
   "simplify": {"done_at":"$NOW","staged_hash":"$HASH"},
   "review":   {"done_at":"$NOW","staged_hash":"$HASH"},
+  "security": {"done_at":"$NOW","staged_hash":"$HASH"},
   "tests":    {"done_at":"$NOW","staged_hash":"$HASH"}
 }
 JSON
@@ -116,6 +119,7 @@ cat > .claude/pipeline-state.json <<JSON
 {
   "simplify": {"staged_hash":"$HASH"},
   "review":   {"staged_hash":"$HASH"},
+  "security": {"staged_hash":"$HASH"},
   "tests":    {"staged_hash":"$HASH"}
 }
 JSON
@@ -154,6 +158,7 @@ bash "$MARK" simplify > /dev/null
 jq '.tests = {"done_at":"2020-01-01T00:00:00Z","staged_hash":"x","decisions":[{"k":"v"}],"evidence_required":["render"],"evidence":{"render":"a.png"}}' \
   .claude/pipeline-state.json > .claude/s.tmp && mv .claude/s.tmp .claude/pipeline-state.json
 bash "$MARK" verify-tests > /dev/null
+bash "$MARK" security > /dev/null
 [ "$(jq -c '[.tests.decisions, .tests.evidence_required, .tests.evidence]' .claude/pipeline-state.json)" \
   = '[[{"k":"v"}],["render"],{"render":"a.png"}]' ] \
   && pass "重蓋 tests 保留 decisions/evidence 等既有欄位" || fail "既有 payload 被覆寫了"
