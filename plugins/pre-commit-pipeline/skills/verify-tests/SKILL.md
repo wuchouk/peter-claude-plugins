@@ -149,9 +149,17 @@ Decisions array 範例：
    在 `decisions[]` 加一筆 `{"type": "live", "status": "skipped", "reason": "<為什麼>"}`
    （跟其他 skip 同一個位置；guard 會印 NOTE 放行），不要填舊的 JSON。
 4. 修的是**問題回報**（triage-report 已用 `pipeline-mark-done.sh repro` 寫入 `.tests.repro`）
-   且 commit 將以 `fix` 開頭 → `repro.spec` 必須是這次 staged diff 裡新增或修改的
-   `tests/e2e/*.spec.ts`（或 `repro.probe` 是改動後跑過、pass=true 的 live probe JSON）。
-   這條**沒有 skip**：回報的路徑做不成測試就回去跟使用者說，不要 commit。
+   且 commit 將以 `fix` 開頭 → 回報的路徑必須是這次改動裡的測試，三選一：
+   - **預設：`repro.spec`**，這次 staged diff（或回報接手後的 commit）裡新增或修改的 `tests/e2e/*.spec.ts`；
+   - 外部來源 bug：`repro.probe`，改動後跑過、pass=true 的 live probe JSON；
+   - **例外：`repro.integration`**，只限畫面操作和 API 呼叫都觸發不到的路徑（背景 worker、排程、外部來源回應之後的重試邏輯）。
+     測試檔同樣要在這次改動裡新增或修改（刪除不算），檔名要照 test runner 慣例取（`*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`、`test_*`，程式檔副檔名；只放在 `tests/` 底下不算），而且不能放在 `tests/e2e/`（那是 e2e，走 `--spec`）。
+     另外要記兩件 gate 驗不了、所以必須寫下來的事：`--why-not-e2e` 說明為什麼畫面／API 觸發不到；
+     `--verified-fails-without-fix` 記下實際驗過的結果：只把修正拿掉（保留新測試）跑一次、確認失敗、還原修正再跑、確認通過，把失敗那行斷言或輸出貼進來。
+     整合測試要打真的依賴（例如真 Postgres），把回報的那段邏輯 mock 掉就不算重現。
+     例：2026-11-11 回報 267d6c76，firm-stats worker 對 TIPO 的重試，用 `apps/firm-stats/tests/ranking-v3-capture-sessions.int.test.ts` 重現。
+     能用 e2e 觸發的路徑不能改用 integration：「e2e 比較難寫」不是理由。
+   這條**沒有 skip**：三種都做不到就回去跟使用者說，不要 commit。
 5. commit 訊息將以 `fix` 開頭（conventional commit）→ marker 必須含 `regression`：
    `{"test": "<新增/更新的 regression test 路徑>"}` 或 `{"skip_reason": "<為何無法自動化>"}`。
    用 CLI 寫，不要手改 JSON：`bash ${CLAUDE_PLUGIN_ROOT}/scripts/pipeline-mark-done.sh regression --test "<路徑>"`（或 `--skip "<原因>"`）。

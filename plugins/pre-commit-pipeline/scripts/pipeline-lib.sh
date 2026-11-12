@@ -514,6 +514,37 @@ pipeline_eval_gate() {
   return 1
 }
 
+# pipeline_repro_integration_problem <test> <why_not_e2e> <verified_fails_without_fix>
+#   Prints why an integration-test reproduction is not acceptable, or nothing.
+#   Shared by `pipeline-mark-done.sh repro --integration` (refuse early) and
+#   pipeline_check_evidence (the gate), so the two cannot disagree. Whether the
+#   test is part of THIS change is checked by the gate only. Blank-only text
+#   counts as empty.
+pipeline_repro_integration_problem() {
+  local t="$1" why="$2" fails="$3"
+  case "$t" in
+    /*|./*|../*|*/../*) echo "repro.integration $t must be a plain repo-relative path (as git prints it)"; return ;;
+    tests/e2e/*|*/tests/e2e/*) echo "repro.integration $t is under tests/e2e/ — an e2e spec is not an integration test; e2e coverage goes through --spec tests/e2e/<x>.spec.ts"; return ;;
+  esac
+  # It has to be a test file: without this, naming the fixed source file itself
+  # (always part of the change) turned the rule into a general-purpose skip.
+  # Test-runner naming plus a code extension; a directory alone (tests/fixtures,
+  # helpers) or a data file (openapi.spec.yaml) does not count.
+  case "${t##*/}" in
+    *.test.*|*.spec.*|*_test.*|*_spec.*|test_*) ;;
+    *) echo "repro.integration $t does not look like a test file (*.test.*, *.spec.*, *_test.*, *_spec.*, test_*)"; return ;;
+  esac
+  case "${t##*.}" in
+    ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rb|rs|java|kt|swift|php|cs|sh|bash|ex|exs) ;;
+    *) echo "repro.integration $t is not a code file — a test runner has to be able to run it"; return ;;
+  esac
+  if [ -z "${why//[[:space:]]/}" ]; then
+    echo "repro.why_not_e2e is empty — say why no UI or API action can reach this path (otherwise it needs an e2e spec)"
+  elif [ -z "${fails//[[:space:]]/}" ]; then
+    echo "repro.verified_fails_without_fix is empty — revert only the fix (keep the new test), run $t, confirm it FAILS, restore the fix, confirm it passes; then record the failing assertion/output with --verified-fails-without-fix \"...\""
+  fi
+}
+
 # pipeline_check_evidence <label> [commit_msg]
 #   Hard-checks the tests marker payload written by /verify-tests:
 #   1. every key in .tests.evidence_required must have a non-empty .tests.evidence[key]
@@ -624,12 +655,36 @@ for line in sys.stdin.read().splitlines():
   # A fix that answers a problem report (.tests.repro, written by
   # `pipeline-mark-done.sh repro` from the triage-report skill) must carry the
   # reported path as a test in THIS diff: the named e2e spec staged (new or
-  # modified), or a live probe JSON that passed after the last staged edit.
+  # modified), a live probe JSON that passed after the last staged edit, or —
+  # for paths no UI/API action reaches — an integration test touched in this
+  # change with a recorded why-not-e2e and fails-without-fix.
   # There is deliberately no skip here — if the path cannot be automated the
   # agent has to come back and say so instead of committing.
-  local repro_report repro_head
-  repro_report=$(jq -r '.repro.report_id // ""' <<< "$entry")
-  repro_head=$(jq -r '.repro.head // ""' <<< "$entry")
+  # The marker is hand-editable JSON, and only fix commits are held to it. For
+  # those, a .repro that is present but not an object, or a head that is not a
+  # commit id, blocks (fail closed); every field is read with tostring so an
+  # object or array value is compared as its JSON text instead of erroring the
+  # read into an empty — that is, skipped — check. Never eval this data.
+  _repro_field() { jq -r --arg k "$1" '(.repro[$k] // "") | tostring' <<< "$entry"; }
+  local repro_report="" repro_head="" repro_type
+  if [ -n "$msg" ] && printf '%s' "$msg" | grep -qEi '^fix([(:!]|$)'; then
+    repro_type=$(jq -r 'if type == "object" then (.repro | type) else "unreadable" end' <<< "$entry" 2>/dev/null || echo unreadable)
+    case "$repro_type" in
+      null) ;;
+      object)
+        repro_report=$(_repro_field report_id)
+        repro_head=$(_repro_field head)
+        if [ -n "$repro_report" ] && [ -n "$repro_head" ] && ! grep -qE '^[0-9a-f]{7,64}$' <<< "$repro_head"; then
+          echo "" >&2
+          echo "[$label] BLOCKED — .tests.repro.head is not a commit id: $repro_head; rewrite the marker with pipeline-mark-done.sh repro" >&2
+          return 1
+        fi ;;
+      *)
+        echo "" >&2
+        echo "[$label] BLOCKED — .tests.repro in the pipeline state could not be read as an object ($repro_type); rewrite it with pipeline-mark-done.sh repro" >&2
+        return 1 ;;
+    esac
+  fi
   # Only a live marker counts: its head must be an ancestor of HEAD (same
   # line of work). Commits after that head count as "this change" too, so a
   # fix that was already committed — or a WIP commit before it — is not asked
@@ -637,19 +692,17 @@ for line in sys.stdin.read().splitlines():
   if [ -n "$repro_report" ] && [ -n "$repro_head" ] && ! (cd "$repo_root" && git merge-base --is-ancestor "$repro_head" HEAD 2>/dev/null); then
     repro_report=""
   fi
-  if [ -n "$repro_report" ] && [ -n "$msg" ] && printf '%s' "$msg" | grep -qEi '^fix([(:!]|$)'; then
-    local repro_spec repro_probe repro_bad="" repro_changed
-    repro_spec=$(jq -r '.repro.spec // ""' <<< "$entry")
-    repro_probe=$(jq -r '.repro.probe // ""' <<< "$entry")
-    repro_changed=$( (cd "$repo_root" && { git diff --cached --name-only; [ -n "$repro_head" ] && git diff --name-only "${repro_head}...HEAD"; } 2>/dev/null) | sort -u)
+  if [ -n "$repro_report" ]; then
+    local repro_bad="" repro_kind="" repro_test="" repro_spec repro_probe repro_integ
+    repro_spec=$(_repro_field spec)
+    repro_probe=$(_repro_field probe)
+    repro_integ=$(_repro_field integration)
     if [ -n "$repro_spec" ]; then
+      repro_kind=spec repro_test="$repro_spec"
       case "$repro_spec" in
         tests/e2e/*.spec.ts) ;;
         *) repro_bad="repro.spec must be a tests/e2e/*.spec.ts file, got: $repro_spec" ;;
       esac
-      if [ -z "$repro_bad" ] && ! printf '%s\n' "$repro_changed" | grep -qxF "$repro_spec"; then
-        repro_bad="repro.spec $repro_spec is not new or modified since the report was taken up (staged diff or commits after ${repro_head:0:9}) — the reported path has to be covered by THIS change"
-      fi
     elif [ -n "$repro_probe" ]; then
       case "$repro_probe" in /*) resolved="$repro_probe" ;; *) resolved="$repo_root/$repro_probe" ;; esac
       if [ ! -s "$resolved" ] || ! jq -e '.pass == true and (.id // "") != ""' "$resolved" >/dev/null 2>&1; then
@@ -659,16 +712,41 @@ for line in sys.stdin.read().splitlines():
           [ -n "$f" ] && [ -e "$repo_root/$f" ] && [ "$repo_root/$f" -nt "$resolved" ] && repro_bad="repro.probe $repro_probe is older than staged file $f — rerun the probe after the last edit"
         done < <(cd "$repo_root" && git diff --cached --name-only 2>/dev/null)
       fi
+    elif [ -n "$repro_integ" ]; then
+      # Integration test as the reproduction: only for paths no UI/API action
+      # reaches (see pipeline-mark-done.sh). Same "touched by THIS change" rule
+      # as the spec, plus the two recorded answers the exception rests on.
+      repro_kind=integration repro_test="$repro_integ"
+      repro_bad=$(pipeline_repro_integration_problem "$repro_integ" "$(_repro_field why_not_e2e)" "$(_repro_field verified_fails_without_fix)")
     else
-      repro_bad="repro has neither spec nor probe"
+      repro_bad="repro has neither spec, probe nor integration"
+    fi
+    # "Touched by THIS change": added/modified/renamed in the staged diff or in
+    # commits after the marker's head, and still in the index — a deletion does
+    # not cover anything. The name list is collected first and matched from a
+    # here-string: piping git straight into `grep -q` let grep's early exit
+    # SIGPIPE the second git diff, and under the guards' pipefail that read as
+    # "not found".
+    if [ -z "$repro_bad" ] && [ -n "$repro_test" ]; then
+      local repro_changed
+      repro_changed=$(cd "$repo_root" && {
+        git -c core.quotePath=false diff --cached --name-only --diff-filter=d
+        if [ -n "$repro_head" ]; then git -c core.quotePath=false diff --name-only --diff-filter=d "${repro_head}...HEAD"; fi
+      } 2>/dev/null || true)
+      if ! (cd "$repo_root" && git cat-file -e ":$repro_test" 2>/dev/null) \
+        || ! grep -qxF -- "$repro_test" <<< "$repro_changed"; then
+        repro_bad="repro.$repro_kind $repro_test is not new or modified since the report was taken up (staged diff or commits after ${repro_head:0:9}) — the reported path has to be covered by THIS change"
+      fi
     fi
     if [ -n "$repro_bad" ]; then
       {
         echo ""
         echo "[$label] BLOCKED — fix for problem report ${repro_report} without its reproduction path as a test:"
         echo "  $repro_bad"
-        echo "  path: $(jq -r '.repro.path // ""' <<< "$entry")"
+        echo "  path: $(_repro_field path)"
         echo "  Add/extend the e2e spec for that path (or rerun the live probe) and record it with: pipeline-mark-done.sh repro --report ${repro_report} --path \"...\" --spec <file>"
+        echo "  Only when no UI or API action can reach the path (background worker, schedule, retry behind an external source):"
+        echo "    pipeline-mark-done.sh repro --report ${repro_report} --path \"...\" --integration <test> --why-not-e2e \"...\" --verified-fails-without-fix \"...\""
       } >&2
       return 1
     fi

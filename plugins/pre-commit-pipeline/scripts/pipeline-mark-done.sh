@@ -13,11 +13,16 @@ Usage: pipeline-mark-done.sh <step>
          (fix commits: writes .tests.regression.test / .skip_reason, the
           fields the fix-without-regression gate reads)
        repro --report <id> --path "<使用者描述/確認的重現路徑>" \
-             (--spec tests/e2e/<x>.spec.ts | --probe .context/scratch/probe/<x>.json) \
+             (--spec tests/e2e/<x>.spec.ts | --probe .context/scratch/probe/<x>.json
+              | --integration <non-e2e test file> --why-not-e2e "<理由>" \
+                --verified-fails-without-fix "<拿掉修正後的失敗輸出>") \
              [--confirmed user|assumed]
          (bug fixes that come from a problem report: the gate then requires
-          that spec to be new/modified in the staged diff, or that probe JSON
-          to be pass=true and fresher than the staged files — no skip)
+          that spec / integration test to be new/modified in the staged diff,
+          or that probe JSON to be pass=true and fresher than the staged
+          files — no skip. --integration is only for paths no UI or API call
+          can reach: background workers, schedules, retries behind an
+          external source)
 EOF
   exit 1
 fi
@@ -59,23 +64,41 @@ fi
 # external-source bugs) a live probe JSON. 2026-09-14: half of the period's
 # fix commits shipped with unit tests only, and the one that started this
 # gate had mocked away the very path the report described.
+#
+# `--integration` (2026-11-11): some reported paths cannot be reached from the
+# UI or an API call at all — a background worker's retry against an external
+# source the e2e suite stubs out. There the reproduction is an integration
+# test against the real dependency (e.g. real Postgres). It is the exception,
+# so it has to say why e2e cannot reach the path and what failed when the fix
+# was taken out; the gate cannot check the latter itself, so it is recorded.
 if [ "$STEP" = "repro" ]; then
   shift
-  REPORT="" RPATH="" SPEC="" PROBE="" CONFIRMED="assumed"
+  REPORT="" RPATH="" SPEC="" PROBE="" INTEG="" WHY="" FAILS="" CONFIRMED="assumed"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --report|--path|--spec|--probe|--confirmed)
+      --report|--path|--spec|--probe|--integration|--why-not-e2e|--verified-fails-without-fix|--confirmed)
         [ $# -ge 2 ] || { echo "repro: $1 needs a value" >&2; exit 1; }
         case "$1" in
           --report) REPORT="$2" ;; --path) RPATH="$2" ;; --spec) SPEC="$2" ;;
-          --probe) PROBE="$2" ;; --confirmed) CONFIRMED="$2" ;;
+          --probe) PROBE="$2" ;; --integration) INTEG="$2" ;; --why-not-e2e) WHY="$2" ;;
+          --verified-fails-without-fix) FAILS="$2" ;; --confirmed) CONFIRMED="$2" ;;
         esac
         shift 2 ;;
       *) echo "repro: unknown argument $1" >&2; exit 1 ;;
     esac
   done
-  if [ -z "$REPORT" ] || [ -z "$RPATH" ] || { [ -z "$SPEC" ] && [ -z "$PROBE" ]; }; then
-    echo "Usage: pipeline-mark-done.sh repro --report <id> --path \"<重現路徑>\" (--spec <e2e spec> | --probe <probe json>) [--confirmed user|assumed]" >&2
+  if [ -z "$REPORT" ] || [ -z "$RPATH" ] || { [ -z "$SPEC" ] && [ -z "$PROBE" ] && [ -z "$INTEG" ]; }; then
+    echo "Usage: pipeline-mark-done.sh repro --report <id> --path \"<重現路徑>\" (--spec <e2e spec> | --probe <probe json> | --integration <test> --why-not-e2e \"<理由>\" --verified-fails-without-fix \"<失敗輸出>\") [--confirmed user|assumed]" >&2
+    exit 1
+  fi
+  if [ -n "$INTEG" ]; then
+    [ -z "$SPEC" ] && [ -z "$PROBE" ] || { echo "repro: --integration cannot be combined with --spec/--probe — pick the one that covers the reported path" >&2; exit 1; }
+    INTEG="${INTEG#./}"   # the gate compares against git's repo-relative names
+    # Same rule the gate applies (pipeline-lib.sh), so a marker this writes passes it.
+    PROBLEM=$(pipeline_repro_integration_problem "$INTEG" "$WHY" "$FAILS")
+    [ -z "$PROBLEM" ] || { echo "repro: $PROBLEM" >&2; exit 1; }
+  elif [ -n "$WHY" ] || [ -n "$FAILS" ]; then
+    echo "repro: --why-not-e2e / --verified-fails-without-fix only go with --integration" >&2
     exit 1
   fi
   case "$CONFIRMED" in user|assumed) ;; *) echo "repro: --confirmed must be user or assumed" >&2; exit 1 ;; esac
@@ -91,9 +114,13 @@ if [ "$STEP" = "repro" ]; then
   # so the fix-regression rule cannot be satisfied with an unrelated string.
   HEAD_NOW=$(git rev-parse HEAD 2>/dev/null || echo "")
   echo "$STATE" | jq --arg r "$REPORT" --arg p "$RPATH" --arg s "$SPEC" --arg pr "$PROBE" --arg c "$CONFIRMED" --arg h "$HEAD_NOW" \
-    '.tests.repro = ({report_id: $r, path: $p, confirmed: $c, head: $h} + (if $s != "" then {spec: $s} else {} end) + (if $pr != "" then {probe: $pr} else {} end))
-     | .tests.regression = {test: (if $s != "" then $s else ("live probe " + $pr) end)}' > "$STATE_FILE"
-  echo "✓ pipeline-mark-done repro — .tests.repro set (report ${REPORT}, ${SPEC:+spec ${SPEC}}${PROBE:+probe ${PROBE}}, confirmed=${CONFIRMED})"
+      --arg i "$INTEG" --arg w "$WHY" --arg f "$FAILS" \
+    '.tests.repro = ({report_id: $r, path: $p, confirmed: $c, head: $h, spec: $s, probe: $pr,
+                      integration: $i, why_not_e2e: $w, verified_fails_without_fix: $f} | with_entries(select(.value != "")))
+     | .tests.regression = {test: (if $s != "" then $s elif $i != "" then $i else ("live probe " + $pr) end)}' > "$STATE_FILE.tmp" \
+    && mv "$STATE_FILE.tmp" "$STATE_FILE" \
+    || { rm -f "$STATE_FILE.tmp"; echo "repro: could not update $STATE_FILE — left unchanged" >&2; exit 1; }
+  echo "✓ pipeline-mark-done repro — .tests.repro set (report ${REPORT}, ${SPEC:+spec ${SPEC}}${PROBE:+probe ${PROBE}}${INTEG:+integration ${INTEG}}, confirmed=${CONFIRMED})"
   exit 0
 fi
 

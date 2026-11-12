@@ -280,7 +280,17 @@ claude plugins install pre-commit-pipeline@peter-claude-plugins
 
 `branch` = 寫下它時所在的分支（detached HEAD 時不寫）。只用來判斷整份狀態檔是不是舊工作留下的，見下一節。
 
-`tests` 專屬的三個欄位由 `/verify-tests` 寫入，並受 `pipeline_check_evidence()` 硬檢查（**會擋，不是慣例**）：`evidence_required` 是這次 diff 需要的證據種類（依 `docs/verification/config.yaml` 判定，例如改到 UI 就要 `render`）、`evidence` 是各種類對應的**真實產物路徑**、`regression` 則在 `fix` 開頭的 commit 上必填（`test` 指向回填的迴歸測試，或 `skip_reason` 說明為何無法自動化）。guard 驗每個證據路徑是存在且非空的檔案或目錄；`live` 由 guard 自己從 staged diff 對 `layers.external_sources.paths` 推導（不信 marker 的 `evidence_required`），並驗 probe JSON 的 `pass: true` 與它比命中的 staged 檔案新；無法真連線時在 `decisions[]` 記一筆 `type: live, status: skipped` 附理由。`repro`（`pipeline-mark-done.sh repro --report … --path … --spec|--probe …`，由 triage-report 寫）標記「這個 fix 回答哪個問題回報、使用者描述的路徑是什麼」：之後的 `fix` commit 必須讓那個 spec 在 staged diff 裡新增或修改（或 probe 在改動後 pass），沒有 skip。內容是否真的對應這次改動仍由寫的人負責。
+`tests` 專屬的三個欄位由 `/verify-tests` 寫入，並受 `pipeline_check_evidence()` 硬檢查（**會擋，不是慣例**）：`evidence_required` 是這次 diff 需要的證據種類（依 `docs/verification/config.yaml` 判定，例如改到 UI 就要 `render`）、`evidence` 是各種類對應的**真實產物路徑**、`regression` 則在 `fix` 開頭的 commit 上必填（`test` 指向回填的迴歸測試，或 `skip_reason` 說明為何無法自動化）。guard 驗每個證據路徑是存在且非空的檔案或目錄；`live` 由 guard 自己從 staged diff 對 `layers.external_sources.paths` 推導（不信 marker 的 `evidence_required`），並驗 probe JSON 的 `pass: true` 與它比命中的 staged 檔案新；無法真連線時在 `decisions[]` 記一筆 `type: live, status: skipped` 附理由。`repro`（`pipeline-mark-done.sh repro --report … --path … --spec|--probe|--integration …`，由 triage-report 寫）標記「這個 fix 回答哪個問題回報、使用者描述的路徑是什麼」：之後的 `fix` commit 必須讓那個 spec 或整合測試在這次改動裡新增或修改（刪除不算；或 probe 在改動後 pass），沒有 skip。內容是否真的對應這次改動仍由寫的人負責。
+
+`--integration <測試檔> --why-not-e2e "…" --verified-fails-without-fix "…"` 是給**畫面和 API 都觸發不到**的路徑用的（背景 worker、排程、外部來源之後的重試）：預設仍是 e2e。
+起因是 2026-11-11 platform 回報 267d6c76，bug 在 firm-stats worker 對 TIPO 的重試，e2e 把外部來源全 stub、TIPO 又只放行台灣 IP，只剩真 Postgres 的整合測試能重現，舊規則下只能 `PIPELINE_SKIP`。
+gate 檢查四件事：測試檔在這次改動裡新增或修改（規則同 spec）、路徑看起來是測試檔（檔名符合 `*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`、`test_*`，且是程式檔副檔名；只放在 `tests/` 底下不算，fixtures、helpers、`openapi.spec.yaml` 都不算）、路徑不在 `tests/e2e/`（是 e2e 就用 `--spec`）、`why_not_e2e` 與 `verified_fails_without_fix` 都不是空白。
+「看起來是測試檔」是對抗式審查抓到的洞：只排除 e2e 的話，指名被修的原始碼檔（它一定在改動裡）再填兩個字串就能過，等於一個通用的 skip。
+gate 逐欄位讀 marker、不 eval：`fix` commit 遇到 `.repro` 不是物件、或 `head` 不是 commit id 就直接擋；欄位是物件或陣列時照 JSON 文字比對，不會讓檢查讀成空的而被跳過。`head` 是合法 commit id 但不在目前分支的歷史上時，照原本的設計視為已失效的 marker（fix 已落地、或換了工作線），不檢查。
+「有動到」只算新增、修改、改名，而且檔案要還在 index 裡；刪除不算。這條 spec 也適用（以前刪掉 spec 也會被當成有動到）。
+仍然靠誠實的部分：兩個文字欄位只檢查不是空白（打一個字就過），測試檔判定只看命名（照 test runner 慣例取名的檔案就算）。
+「拿掉修正測試會失敗」gate 沒辦法自己驗（要真的依賴，例如 Postgres），所以要求把驗證時看到的失敗斷言或輸出寫進 marker；它是一份紀錄，不是證明，跟 `--confirmed` 一樣留給 review 與稽核看。
+這個欄位刻意要值、不是開關：布林旗標等於多打一個字就過，寫下失敗的那一行至少逼人真的跑過一次。
 
 ### 舊工作留下的狀態檔一律作廢
 
@@ -394,6 +404,18 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | W2 | 蓋章後同一條分支又 commit 了別的檔案 | 章照舊有效、放行 |
 | W3 | `first_marked_head` 指向不存在的 commit | 過期；下一次寫入只留新章 |
 | W4 | 狀態檔是壞 JSON | 寫入失敗、原檔保留（不被當成過期吞掉） |
+| X1–X2 | 問題回報的 `repro --spec`：spec 在／不在這次 diff 裡；`feat:` 訊息 | 放行／擋下／不跑 repro（舊行為不變） |
+| X3 | `repro --integration`，測試在 diff 裡、理由與驗證欄位齊全 | 放行；真實 commit（PreToolUse 與 commit-msg 兩條）都放行 |
+| X4–X5 | integration 缺 `why_not_e2e`（空白）／缺 `verified_fails_without_fix` | CLI 拒絕；手改 marker 後 gate 擋下（X5 訊息說明怎麼驗），真實 commit 兩條都擋 |
+| X6–X7 | integration 指向 `tests/e2e/`／測試檔沒在這次改動裡 | 擋下 |
+| X8 | `--integration` 與 `--spec` 混用；`--why-not-e2e` 單獨出現 | CLI 拒絕 |
+| X9 | 手改 marker：欄位是物件／陣列、`.repro` 是字串、`head` 不是 commit id | `fix` 一律擋下，marker 內容不會被執行；`feat` 不受壞 marker 影響 |
+| X10 | `repro --probe`：pass 且較新／比 staged 檔舊／pass=false | 放行／擋下／擋下（舊行為不變） |
+| X11 | marker 只有 report 與 path | 擋下 |
+| X12 | 測試在 marker 之後的 WIP commit 裡，fix commit 只帶修正 | 放行 |
+| X13 | integration 指向被修的原始碼、`openapi.spec.yaml`、`tests/fixtures/`、`tests/helpers.ts`；`./` 開頭的路徑 | 擋下（不是測試檔）；CLI 去掉 `./` |
+| X14 | 刪掉既有測試 | 不算有動到，擋下 |
+| X15 | marker 之後有 WIP commit，測試在最後的 fix commit 才 stage（兩條真實 commit 路徑） | 放行（第一版的 `git diff \| grep -q` 會因 SIGPIPE＋pipefail 誤擋） |
 
 ## 上線（在 worktree 改完之後）
 

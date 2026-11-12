@@ -47,11 +47,11 @@ gate_run() {
 
 # 兩條執法路徑各自的結果。純文件豁免住在 guard 裡（在 pipeline_eval_gate 之前），
 # 所以只用 gate_run 測不到它——兩條都要各自驗，否則會出現「lib 對了但某條路徑沒接上」。
-guard_run() {   # $1 = pretooluse|gitnative
-  local layer="$1"
+guard_run() {   # $1 = pretooluse|gitnative, $2 = PreToolUse 看到的 commit 訊息（預設 docs: x）
+  local layer="$1" msg="${2:-docs: x}"
   case "$layer" in
     pretooluse)
-      G_OUT=$(echo '{"tool_input":{"command":"git commit -m \"docs: x\""}}' \
+      G_OUT=$(printf '{"tool_input":{"command":"git commit -m \\"%s\\""}}' "$msg" \
         | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && G_RC=0 || G_RC=$? ;;
     gitnative)
       G_OUT=$(bash "$PLUGIN/hooks/git-commit-msg-guard.sh" 2>&1) && G_RC=0 || G_RC=$? ;;
@@ -739,6 +739,200 @@ add_lines app.py 5 A
 printf '{not json' > .claude/pipeline-state.json
 if bash "$MARK" simplify >/dev/null 2>&1; then fail "W4 壞 JSON 被默默覆寫"; else pass "W4 壞 JSON 寫入失敗、不覆寫"; fi
 [ "$(cat .claude/pipeline-state.json)" = '{not json' ] && pass "W4 原檔保留" || fail "W4 原檔被改了"
+
+echo ""
+echo "=== X) 問題回報的 repro 證據：e2e spec（原路徑）與 integration（e2e 觸發不到的路徑）==="
+# 2026-11-11 platform 回報 267d6c76：bug 在背景 worker 對 TIPO 的重試，畫面觸發不到、
+# e2e 又把外部來源全 stub，只能用真 Postgres 的整合測試重現。之前這條規則只認 e2e／probe，
+# 結果只能 PIPELINE_SKIP。這組情境以前是零覆蓋（repro 檢查拿掉測試也不會紅）。
+# gate 呼叫沿用 W 組的 enforce_run（pipeline_enforce commit test "<訊息>"，結果在 E_RC／E_OUT）。
+INTEG_T="apps/worker/tests/retry.int.test.ts"
+REC=(--integration "$INTEG_T" --why-not-e2e "背景 worker，畫面與 API 觸發不到；e2e 把外部來源全 stub" \
+     --verified-fails-without-fix "拿掉修正：expected 2 capture sessions, got 1")
+repro_repo() {   # $1 = repo 名；修正 + 一支測試檔（$2）一起 stage，四個章蓋好
+  new_repo "$1"
+  echo "fixed" >> app.py
+  mkdir -p "$(dirname "$2")" && echo "test('repro', () => {})" > "$2"
+  # 先放 .gitignore：mark-done 第一次寫入會改它，事先 stage 好，章只要蓋一次、真實 commit 也對得上
+  echo ".claude/pipeline-state.json" > .gitignore
+  git add app.py "$2" .gitignore
+  for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+}
+set_repro() {   # 手改 marker（模擬繞過 CLI 驗證、直接寫 JSON 的情況）；參數照傳給 jq
+  jq "$@" .claude/pipeline-state.json > .claude/s.tmp && mv .claude/s.tmp .claude/pipeline-state.json
+}
+expect_blocked() {   # $1 = 標籤, $2 = 擋下訊息裡必須出現的字串
+  enforce_run "fix: x"
+  { [ "$E_RC" != "0" ] && printf '%s' "$E_OUT" | grep -qF -- "$2"; } \
+    && pass "$1" || fail "$1（rc=${E_RC}）：$E_OUT"
+}
+# 兩個真實 commit 入口：PreToolUse（Claude 的 Bash 工具）與 git commit-msg。
+# 這裡刻意不用 install-git-hook.sh：它裝的是 pre-commit stage，拿不到訊息，repro 規則在那裡
+# 不會跑；platform 是靠 husky 的 .husky/commit-msg 把訊息檔傳進 guard，這裡照那個形狀接。
+real_commit() {   # $1 = 訊息；回傳 0 = 兩條都放行、1 = 兩條都擋、2 = 兩條不一致
+  local git_rc pre_rc
+  guard_run pretooluse "$1"; [ "$G_RC" = "0" ] && pre_rc=0 || pre_rc=1
+  printf '#!/bin/sh\nexec bash "%s" "$1"\n' "$PLUGIN/hooks/git-commit-msg-guard.sh" > .git/hooks/commit-msg
+  chmod +x .git/hooks/commit-msg
+  git commit -qm "$1" >/dev/null 2>&1 && git_rc=0 || git_rc=1
+  [ "$pre_rc" = "$git_rc" ] || return 2
+  return "$pre_rc"
+}
+
+# X1 — e2e 舊路徑：spec 在 staged diff 裡 → 放行（行為不變）
+repro_repo repro-e2e tests/e2e/report.spec.ts
+bash "$MARK" repro --report r1 --path "上傳 → 清單 → 第 3 筆" --spec tests/e2e/report.spec.ts >/dev/null
+enforce_run "fix: x"
+[ "$E_RC" = "0" ] && pass "X1 e2e spec 在這次 diff 裡 → 放行" || fail "X1 e2e 舊路徑被擋：$E_OUT"
+[ "$(jq -r '.tests.regression.test' .claude/pipeline-state.json)" = "tests/e2e/report.spec.ts" ] \
+  && pass "X1 regression.test 仍指向 spec" || fail "X1 regression.test 不對"
+
+# X2 — e2e 舊路徑：spec 不在 diff 裡 → 擋下（行為不變）
+repro_repo repro-e2e-missing apps/x.ts
+bash "$MARK" repro --report r2 --path "p" --spec tests/e2e/other.spec.ts >/dev/null
+expect_blocked "X2 e2e spec 沒動 → 擋下" "repro.spec tests/e2e/other.spec.ts is not new or modified"
+enforce_run "feat: x"
+[ "$E_RC" = "0" ] && pass "X2 非 fix 訊息不跑 repro（行為不變）" || fail "X2 feat 也被 repro 擋：$E_OUT"
+
+# X3 — integration：測試在 diff 裡、理由與驗證欄位齊全 → 放行，真實 commit 兩條路徑都放行
+repro_repo repro-integ "$INTEG_T"
+bash "$MARK" repro --report 267d6c76 --path "背景 worker 抓 TIPO 失敗後重試" "${REC[@]}" >/dev/null 2>&1 \
+  && pass "X3 CLI 接受 --integration" || fail "X3 CLI 拒絕了完整的 --integration"
+jq -e --arg t "$INTEG_T" '.tests.repro.integration == $t and (.tests.repro.why_not_e2e | length > 0)
+  and (.tests.repro.verified_fails_without_fix | length > 0) and .tests.regression.test == $t
+  and (.tests.repro | has("spec") or has("probe") | not)' .claude/pipeline-state.json >/dev/null \
+  && pass "X3 marker 只記 integration／理由／驗證，regression.test 指向那支測試" || fail "X3 marker 內容不對：$(jq -c .tests.repro .claude/pipeline-state.json)"
+enforce_run "fix: x"
+[ "$E_RC" = "0" ] && pass "X3 gate 放行" || fail "X3 gate 擋下：$E_OUT"
+real_commit "fix(firm-stats): x"; rc=$?
+[ "$rc" = "0" ] && pass "X3 真實 commit（PreToolUse + git commit-msg）放行" || fail "X3 真實 commit 結果 rc=${rc}"
+
+# X4 — 缺理由：CLI 拒絕；手改成空白 → gate 擋下並指名 why_not_e2e
+repro_repo repro-integ-nowhy "$INTEG_T"
+bash "$MARK" repro --report r4 --path "p" --integration "$INTEG_T" \
+  --verified-fails-without-fix "failed" >/dev/null 2>&1 \
+  && fail "X4 CLI 接受了沒有 --why-not-e2e 的 integration" || pass "X4 CLI 拒絕缺理由"
+bash "$MARK" repro --report r4 --path "p" "${REC[@]}" >/dev/null
+set_repro '.tests.repro.why_not_e2e = "   "'
+expect_blocked "X4 gate 擋下空白理由" "why_not_e2e is empty"
+real_commit "fix: x"; rc=$?
+[ "$rc" = "1" ] && pass "X4 真實 commit 兩條路徑都擋" || fail "X4 真實 commit 結果 rc=${rc}"
+
+# X5 — 缺「已驗證拿掉修正會失敗」：CLI 拒絕；手刪欄位 → gate 擋下並說明怎麼驗
+repro_repo repro-integ-noverify "$INTEG_T"
+bash "$MARK" repro --report r5 --path "p" --integration "$INTEG_T" --why-not-e2e "w" >/dev/null 2>&1 \
+  && fail "X5 CLI 接受了沒有 --verified-fails-without-fix 的 integration" || pass "X5 CLI 拒絕缺驗證欄位"
+bash "$MARK" repro --report r5 --path "p" "${REC[@]}" >/dev/null
+set_repro 'del(.tests.repro.verified_fails_without_fix)'
+expect_blocked "X5 gate 擋下並說明怎麼驗（拿掉修正→失敗→還原→通過）" "verified_fails_without_fix is empty — revert only the fix"
+real_commit "fix: x"; rc=$?
+[ "$rc" = "1" ] && pass "X5 真實 commit 兩條路徑都擋" || fail "X5 真實 commit 結果 rc=${rc}"
+
+# X6 — integration 指向 e2e 目錄：CLI 拒絕；手改 → gate 擋下要求改用 --spec
+repro_repo repro-integ-e2epath apps/web/tests/e2e/a.spec.ts
+bash "$MARK" repro --report r6 --path "p" --integration apps/web/tests/e2e/a.spec.ts --why-not-e2e "w" \
+  --verified-fails-without-fix "f" >/dev/null 2>&1 \
+  && fail "X6 CLI 接受了 e2e 路徑當 integration" || pass "X6 CLI 拒絕 e2e 路徑"
+bash "$MARK" repro --report r6 --path "p" "${REC[@]}" >/dev/null
+set_repro '.tests.repro.integration = "apps/web/tests/e2e/a.spec.ts"'
+expect_blocked "X6 gate 擋下 e2e 路徑冒充 integration" "is under tests/e2e/"
+
+# X7 — integration 測試不在這次改動裡 → 擋下
+repro_repo repro-integ-untouched apps/x.ts
+bash "$MARK" repro --report r7 --path "p" "${REC[@]}" >/dev/null
+expect_blocked "X7 integration 測試沒動 → 擋下" "repro.integration $INTEG_T is not new or modified"
+
+# X8 — --integration 不能跟 --spec 混用；理由／驗證欄位不能單獨出現
+bash "$MARK" repro --report r8 --path "p" --spec tests/e2e/a.spec.ts "${REC[@]}" >/dev/null 2>&1 \
+  && fail "X8 CLI 接受了 --spec + --integration" || pass "X8 CLI 拒絕 --spec 與 --integration 混用"
+bash "$MARK" repro --report r8 --path "p" --spec tests/e2e/a.spec.ts --why-not-e2e "w" >/dev/null 2>&1 \
+  && fail "X8 CLI 接受了沒有 --integration 的 --why-not-e2e" || pass "X8 CLI 拒絕單獨的 --why-not-e2e"
+
+# X9 — 手改的 marker 不能讓檢查讀成空的（fail-open）或被當成程式碼執行。第一版用
+#      eval "$(jq @sh)" 一次讀完：物件值讓 jq 失敗→檢查整段被跳過；陣列值會被 eval 執行。
+repro_repo repro-malformed apps/x.ts
+bash "$MARK" repro --report r9 --path "p" --spec tests/e2e/none.spec.ts >/dev/null
+set_repro '.tests.repro.why_not_e2e = {"x": 1}'
+expect_blocked "X9 欄位是物件 → 仍擋下（不 fail-open）" "repro.spec tests/e2e/none.spec.ts is not new or modified"
+set_repro --arg f "$PWD/PWNED" 'del(.tests.repro.why_not_e2e) | .tests.repro.report_id = ["x", "touch", $f]'
+expect_blocked "X9 欄位是陣列 → 仍擋下" "is not new or modified"
+[ ! -e PWNED ] && pass "X9 marker 的值不會被當成指令執行" || fail "X9 marker 內容被執行了"
+set_repro '.tests.repro = "garbage"'
+expect_blocked "X9 .repro 不是物件 → 擋下並說明" ".tests.repro in the pipeline state could not be read as an object (string)"
+enforce_run "feat: x"
+[ "$E_RC" = "0" ] && pass "X9 壞掉的 .repro 只擋 fix commit，feat 照常放行" || fail "X9 feat 也被壞 marker 擋：$E_OUT"
+bash "$MARK" repro --report r9 --path "p" --spec tests/e2e/none.spec.ts >/dev/null
+set_repro '.tests.repro.head = {"x": 1}'
+expect_blocked "X9 head 不是 commit id（物件）→ 擋下，不是靜默跳過" ".tests.repro.head is not a commit id"
+
+# X10 — --probe 舊路徑（行為不變）：pass 且比 staged 檔新 → 放行；pass=false、比 staged 檔舊 → 擋
+repro_repo repro-probe apps/x.ts
+mkdir -p .context/scratch/probe
+echo '{"pass": true, "id": "US123", "source": "uspto"}' > .context/scratch/probe/p.json
+bash "$MARK" repro --report r10 --path "p" --probe .context/scratch/probe/p.json >/dev/null
+enforce_run "fix: x"
+[ "$E_RC" = "0" ] && pass "X10 probe pass=true 且較新 → 放行" || fail "X10 probe 被擋：$E_OUT"
+touch -t 200001010000 .context/scratch/probe/p.json
+expect_blocked "X10 probe 比 staged 檔舊 → 擋下" "is older than staged file"
+echo '{"pass": false, "id": "US123", "source": "uspto"}' > .context/scratch/probe/p.json
+expect_blocked "X10 probe pass=false → 擋下" "missing or not pass=true"
+
+# X11 — marker 只有 report／path，三種證據都沒有 → 擋下
+repro_repo repro-neither apps/x.ts
+bash "$MARK" repro --report r11 --path "p" --spec tests/e2e/a.spec.ts >/dev/null
+set_repro 'del(.tests.repro.spec)'
+expect_blocked "X11 三種證據都沒有 → 擋下" "neither spec, probe nor integration"
+
+# X12 — 測試在 marker 之後先以 WIP commit 進來，最後的 fix commit 只帶修正 → 放行
+new_repo repro-integ-earlier
+bash "$MARK" repro --report r12 --path "p" "${REC[@]}" >/dev/null
+mkdir -p "$(dirname "$INTEG_T")" && echo "test" > "$INTEG_T" && git add "$INTEG_T"
+PIPELINE_SKIP=1 git commit -qm "WIP: test first" --no-verify
+echo "fixed" >> app.py && echo ".claude/pipeline-state.json" > .gitignore && git add app.py .gitignore
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+enforce_run "fix: x"
+[ "$E_RC" = "0" ] && pass "X12 測試在 marker 之後的 commit 裡 → 算這次改動、放行" || fail "X12 被擋：$E_OUT"
+
+# X13 — integration 不能指向被修的原始碼檔（它一定在改動裡，否則就是通用 skip）
+repro_repo repro-integ-source apps/worker/src/retry.ts
+bash "$MARK" repro --report r13 --path "p" --integration apps/worker/src/retry.ts --why-not-e2e "w" \
+  --verified-fails-without-fix "f" >/dev/null 2>&1 \
+  && fail "X13 CLI 接受了原始碼檔當 integration" || pass "X13 CLI 拒絕非測試檔"
+bash "$MARK" repro --report r13 --path "p" "${REC[@]}" >/dev/null
+set_repro '.tests.repro.integration = "apps/worker/src/retry.ts"'
+expect_blocked "X13 gate 擋下非測試檔" "does not look like a test file"
+for bad in api/openapi.spec.yaml apps/worker/tests/fixtures/data.json apps/worker/tests/helpers.ts; do
+  [ -n "$(. "$PLUGIN/scripts/pipeline-lib.sh"; pipeline_repro_integration_problem "$bad" w f)" ] \
+    && pass "X13 $bad 不算測試檔" || fail "X13 $bad 被當成測試檔"
+done
+bash "$MARK" repro --report r13 --path "p" --integration "./$INTEG_T" --why-not-e2e "w" \
+  --verified-fails-without-fix "f" >/dev/null
+[ "$(jq -r '.tests.repro.integration' .claude/pipeline-state.json)" = "$INTEG_T" ] \
+  && pass "X13 CLI 去掉開頭的 ./（gate 用 git 的路徑比對）" || fail "X13 ./ 沒被正規化"
+
+# X14 — 刪掉既有測試不算「這次改動有動到」
+new_repo repro-integ-deleted
+mkdir -p "$(dirname "$INTEG_T")" && echo "test" > "$INTEG_T" && git add "$INTEG_T"
+PIPELINE_SKIP=1 git commit -qm "existing test" --no-verify
+git rm -q "$INTEG_T"; echo "fixed" >> app.py; echo ".claude/pipeline-state.json" > .gitignore; git add app.py .gitignore
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+bash "$MARK" repro --report r14 --path "p" "${REC[@]}" >/dev/null
+expect_blocked "X14 刪掉的測試 → 不算、擋下" "is not new or modified"
+
+# X15 — marker 之後先有一個 WIP commit（修正），最後的 fix commit 才 stage 測試。
+#      第一版把「有動到」寫成 git diff … | grep -q：grep 找到就關掉 pipe，第二個 git diff
+#      收到 SIGPIPE，guard 的 pipefail 把它讀成「沒找到」→ 明明有測試卻被擋（X1／X3 在 marker
+#      之後沒有 commit，所以測不到）。這裡走兩條真實 commit 路徑。
+new_repo repro-integ-wip-first
+bash "$MARK" repro --report r15 --path "p" "${REC[@]}" >/dev/null
+for i in 1 2 3 4 5 6 7 8; do echo "w$i" > "wip$i.txt"; done
+echo "fixed" >> app.py; git add app.py wip*.txt
+PIPELINE_SKIP=1 git commit -qm "WIP: fix first" --no-verify
+mkdir -p "$(dirname "$INTEG_T")" && echo "test" > "$INTEG_T"
+echo ".claude/pipeline-state.json" > .gitignore; git add "$INTEG_T" .gitignore
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+real_commit "fix: x"; rc=$?
+[ "$rc" = "0" ] && pass "X15 marker 之後有 commit、測試在最後才 stage → 兩條真實 commit 都放行" || fail "X15 結果 rc=${rc}"
 
 cd "$WORK" || exit 1
 echo ""
