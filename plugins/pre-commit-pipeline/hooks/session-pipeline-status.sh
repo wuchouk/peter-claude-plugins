@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # session-pipeline-status.sh — SessionStart hook
-# 靜默版：只在 dirty diff + stale/missing marker 時印一行提示
-# 乾淨 repo 或 marker 新 → 完全靜默
+# 靜默版：只對開了 gate 的 repo（pre-commit-pipeline.mode=full）說話，而且只在
+# dirty diff + stale/missing marker 時印一行提示；乾淨 repo 或 marker 新 → 完全靜默。
+# 兩個例外，都跟 repo 乾不乾淨無關：mode 的值讀不懂（commit 會被擋，先講）、
+# 以及留著舊蓋章紀錄卻沒設 mode 的 repo（提醒它現在沒人管）。
 set -euo pipefail
 PLUGIN_DIR="$(cd "$(dirname "$0")/.." && pwd)"   # 在 cd 到 repo 之前解析，相對路徑呼叫也找得到 lib
 
@@ -35,6 +37,26 @@ fi
 
 cd "$REPO_ROOT"
 
+# shellcheck source=/dev/null
+. "$PLUGIN_DIR/scripts/pipeline-lib.sh"
+_PIPELINE_REPO_ROOT="$REPO_ROOT"
+
+# 這個 repo 沒開 gate（pre-commit-pipeline.mode 未設或 off）→ 靜默：提示「下次 commit 需要哪些步驟」
+# 對不受管的 repo 是假訊息。沒開是預設狀態，所以排在 git status 之前——那是這支 hook 裡唯一會
+# 隨 repo 大小變貴的指令，不受管的 repo 不必付。值讀不懂時 commit 會被擋，lib 的說明原樣印到
+# stdout（SessionStart 只把 stdout 加進 context）。
+pipeline_repo_mode 2>&1 || exit 0
+if [ "$_PIPELINE_REPO_MODE" != "full" ]; then
+  # 以前受管（留著蓋章紀錄）、現在卻沒設 mode 的 repo：gate 在規則改成「明講才管」那一刻就不管它了，
+  # 而且沒有任何東西會出聲。每次開 session 講一次，直到有人決定設 full 或 off。
+  # 明確設成 off 的 repo 不講（_PIPELINE_REPO_MODE_UNSET 只在「什麼都沒設」時是 1）。
+  if [ "${_PIPELINE_REPO_MODE_UNSET:-}" = "1" ] && [ -f "$REPO_ROOT/.claude/pipeline-state.json" ]; then
+    echo "[pre-commit-pipeline] 這個 repo 留有以前的蓋章紀錄（.claude/pipeline-state.json），但沒有設 pre-commit-pipeline.mode，所以 commit gate 現在不管它。"
+    echo "  要不要管由使用者決定，請先問，不要自行設定。要管：git config --local pre-commit-pipeline.mode full；決定不管：設成 off，這則提示就不再出現。"
+  fi
+  exit 0
+fi
+
 # Working tree 完全乾淨（沒 staged、沒 modified、沒 untracked）→ 靜默
 if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
   exit 0
@@ -43,8 +65,6 @@ fi
 NOW_EPOCH=$(date +%s)
 
 # 步驟清單與指令名都從 pipeline-steps.json 讀（gates.commit + help 的第一個字），不在這裡寫死
-# shellcheck source=/dev/null
-. "$PLUGIN_DIR/scripts/pipeline-lib.sh"
 COMMIT_KEYS=$(pipeline_gate_steps commit 2>/dev/null | tr '\n' ' ' || true)
 COMMIT_CMDS=""
 for step in $COMMIT_KEYS; do

@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # promote-plugin.sh — 把 worktree 裡改好的 pre-commit-pipeline 變更上線到這台機器。
 #
-# 兩件事：(1) 把 worktree 的分支併進主 checkout；(2) 把主 checkout 的外掛內容
-# rsync 進 Claude Code 的 plugin cache（PreToolUse 層讀的是 cache 副本，不同步的話
-# git 層是新規則、Claude 內建層還是舊規則）。最後印出兩處 pipeline-lib.sh 的雜湊值
-# 自我驗證，並用主 checkout 的版本重跑一次情境測試。
+# 兩件事：(1) 把 worktree 的外掛內容 rsync 進 Claude Code 的 plugin cache（PreToolUse
+# 層讀的是 cache 副本）；(2) 驗證過後才把 worktree 的分支併進主 checkout（git 層與
+# pipeline-mark-done.sh 讀的是主 checkout）。
+#
+# 順序是 cache 先、main 後，而且 main 在驗證通過之前不動（2026-11 調整，原本相反）：
+#   - 「cache 新、main 舊」是相容的那個方向：新 guard 擋下時，舊的蓋章腳本照樣寫章。
+#     反過來（main 新、cache 舊）會卡死：舊 guard 照舊規則擋下，叫 agent 去跑主 checkout
+#     的蓋章腳本，而新版蓋章腳本在沒開 gate 的 repo 不寫章，章永遠補不齊。
+#   - 驗證或測試失敗時只需要還原 cache。原本 main 已經 fast-forward 了卻不會退回，
+#     兩邊就停在不一致的狀態。
 #
 # 先印出要做什麼並等確認，輸入 yes 才動手。只讀/寫這個外掛的檔案，不碰任何專案。
 set -euo pipefail
@@ -36,10 +42,10 @@ VERSION="$(jq -r '.version' "$WORKTREE/$REL/.claude-plugin/plugin.json")"
 CACHE="$HOME/.claude/plugins/cache/peter-claude-plugins/pre-commit-pipeline/$VERSION"
 
 say "將要執行的動作"
-say "  1. 把分支 ${BRANCH}（${WORKTREE}）併進主 checkout $MAIN 的 main"
-say "  2. rsync $MAIN/$REL/ → $CACHE/（Claude Code 讀的副本，版本取自 plugin.json）"
-say "  3. 印出兩處 pipeline-lib.sh 的 SHA256 確認一致"
-say "  4. 用主 checkout 的版本重跑 tests/gate-scenarios.sh"
+say "  1. rsync $WORKTREE/$REL/ → $CACHE/（Claude Code 讀的副本，版本取自 plugin.json）"
+say "  2. 印出兩處 pipeline-lib.sh 的 SHA256 確認一致"
+say "  3. 用這個 worktree 的版本重跑 tests/gate-scenarios.sh"
+say "  4. 都通過之後，把分支 ${BRANCH} 併進主 checkout $MAIN 的 main"
 say ""
 say "前置檢查"
 
@@ -63,6 +69,14 @@ MAIN_BRANCH="$(git -C "$MAIN" rev-parse --abbrev-ref HEAD)"
 [ "$MAIN_BRANCH" = "main" ] || die "主 checkout 目前在 ${MAIN_BRANCH}，不是 main"
 say "  · 主 checkout 乾淨且在 main ✓"
 
+# The merge is the LAST step now, so find out here whether it can happen at all —
+# before the cache is touched. (A branch already merged is its own ancestor and
+# passes: the later merge is then a no-op and the sync still runs.)
+git -C "$MAIN" merge-base --is-ancestor main "$BRANCH" 2>/dev/null \
+  || die "無法 fast-forward（main 已經往前走了）。請自行決定要 merge PR 還是 rebase，
+     完成後重跑這支腳本；它會偵測到已經併好並直接做同步。"
+say "  · 分支可以 fast-forward 併進 main ✓"
+
 say ""
 say "這次要併進來的 commit："
 git -C "$MAIN" log --oneline main.."$BRANCH" | sed 's/^/      /' || true
@@ -79,16 +93,7 @@ else
 fi
 
 say ""
-say "[1/4] 合併分支"
-if git -C "$MAIN" merge --ff-only "$BRANCH" 2>/dev/null; then
-  say "  fast-forward 完成"
-else
-  die "無法 fast-forward（main 已經往前走了）。請自行決定要 merge PR 還是 rebase，
-     完成後重跑這支腳本；它會偵測到已經併好並直接做同步。"
-fi
-
-say ""
-say "[2/4] 同步 plugin cache"
+say "[1/4] 同步 plugin cache"
 # The cache is what Claude Code actually runs, and rsync --delete replaces it
 # wholesale. Everything after this point can still fail (verification, the test
 # run), so keep a copy and put it back rather than leaving a half-verified gate
@@ -103,31 +108,41 @@ die_rollback() { restore_cache; die "$1"; }
 if [ -d "$CACHE" ]; then
   CACHE_BAK="$(mktemp -d "${TMPDIR:-/tmp}/pipeline-cache-bak.XXXXXX")"
   rsync -a "$CACHE/" "$CACHE_BAK/"
-  rsync -a --delete --exclude='.git' --exclude='.in_use' "$MAIN/$REL/" "$CACHE/"
+  rsync -a --delete --exclude='.git' --exclude='.in_use' "$WORKTREE/$REL/" "$CACHE/"
   say "  已同步（同步前的內容備份在 ${CACHE_BAK}）"
 else
   say "  跳過（cache 不存在）"
 fi
 
 say ""
-say "[3/4] 驗證兩處內容一致"
-H_MAIN=$(shasum -a 256 "$MAIN/$REL/scripts/pipeline-lib.sh" | awk '{print $1}')
-say "  主 checkout : $H_MAIN"
+say "[2/4] 驗證兩處內容一致"
+H_SRC=$(shasum -a 256 "$WORKTREE/$REL/scripts/pipeline-lib.sh" | awk '{print $1}')
+say "  worktree    : $H_SRC"
 if [ -d "$CACHE" ]; then
   H_CACHE=$(shasum -a 256 "$CACHE/scripts/pipeline-lib.sh" | awk '{print $1}')
   say "  plugin cache: $H_CACHE"
-  [ "$H_MAIN" = "$H_CACHE" ] || die_rollback "兩處的 pipeline-lib.sh 不一致，cache 同步沒成功"
-  DRIFT=$(diff -rq "$MAIN/$REL" "$CACHE" --exclude='.git' --exclude='.in_use' 2>/dev/null || true)
+  [ "$H_SRC" = "$H_CACHE" ] || die_rollback "兩處的 pipeline-lib.sh 不一致，cache 同步沒成功"
+  DRIFT=$(diff -rq "$WORKTREE/$REL" "$CACHE" --exclude='.git' --exclude='.in_use' 2>/dev/null || true)
   [ -z "$DRIFT" ] || { printf '%s\n' "$DRIFT" | sed 's/^/      /'; die_rollback "還有其他檔案不一致"; }
   say "  一致 ✓"
 fi
 
 say ""
-say "[4/4] 用主 checkout 的版本重跑情境測試"
-if bash "$MAIN/$REL/tests/gate-scenarios.sh" | tail -3; then
+say "[3/4] 用這個 worktree 的版本重跑情境測試"
+if bash "$WORKTREE/$REL/tests/gate-scenarios.sh" | tail -3; then
   :
 else
-  die_rollback "情境測試沒過 —— 這個版本不該留在 cache 裡"
+  die_rollback "情境測試沒過 —— 這個版本不該留在 cache 裡（主 checkout 還沒動）"
+fi
+
+say ""
+say "[4/4] 合併分支"
+# Already checked in the preflight, so a failure here means main moved while the
+# tests ran. The cache goes back with it: main stays old, cache returns to old.
+if git -C "$MAIN" merge --ff-only "$BRANCH" 2>/dev/null; then
+  say "  fast-forward 完成"
+else
+  die_rollback "無法 fast-forward（main 在這支腳本執行期間往前走了）。重跑這支腳本。"
 fi
 
 # Only now is the new copy known good; drop the backup.

@@ -32,6 +32,9 @@ new_repo() {
   git init -q .
   git config user.email t@t; git config user.name t
   git config commit.gpgsign false
+  # 受管與否看這個設定，不看 .claude/（上面那個 mkdir 只是讓手寫 state 的情境有地方放）。
+  # 情境 Y 會把它拿掉／改掉，證明沒設就不管。
+  git config pre-commit-pipeline.mode full
   printf 'line1\nline2\nline3\n' > app.py
   git add app.py
   PIPELINE_SKIP=1 git commit -qm "init" --no-verify
@@ -47,11 +50,11 @@ gate_run() {
 
 # 兩條執法路徑各自的結果。純文件豁免住在 guard 裡（在 pipeline_eval_gate 之前），
 # 所以只用 gate_run 測不到它——兩條都要各自驗，否則會出現「lib 對了但某條路徑沒接上」。
-guard_run() {   # $1 = pretooluse|gitnative, $2 = PreToolUse 看到的 commit 訊息（預設 docs: x）
-  local layer="$1" msg="${2:-docs: x}"
+guard_run() {   # $1 = pretooluse|gitnative, $2 = PreToolUse 看到的 commit 訊息（預設 docs: x）, $3 = 指令（預設 git commit -m）
+  local layer="$1" msg="${2:-docs: x}" cmd="${3:-git commit -m}"
   case "$layer" in
     pretooluse)
-      G_OUT=$(printf '{"tool_input":{"command":"git commit -m \\"%s\\""}}' "$msg" \
+      G_OUT=$(printf '{"tool_input":{"command":"%s \\"%s\\""}}' "$cmd" "$msg" \
         | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && G_RC=0 || G_RC=$? ;;
     gitnative)
       G_OUT=$(bash "$PLUGIN/hooks/git-commit-msg-guard.sh" 2>&1) && G_RC=0 || G_RC=$? ;;
@@ -645,8 +648,9 @@ out=$(guard_from_primary "{\"cwd\":\"$WT\",\"tool_input\":{\"command\":\"git com
 
 echo ""
 echo "=== W) 狀態檔是別條工作線留下的 → 整份視為過期（桌面 app 重用 worktree 資料夾，2026-10-24／10-26）==="
-enforce_run() {   # $1 = commit message first line
-  E_OUT=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"; pipeline_enforce commit test "$1" ) 2>&1 ) \
+enforce_run() {   # $1 = commit message first line, $2 = gate（預設 commit）, $3 = steps json（預設外掛那份）
+  E_OUT=$( ( . "$PLUGIN/scripts/pipeline-lib.sh"
+             PIPELINE_STEPS_JSON="${3:-$PLUGIN/pipeline-steps.json}" pipeline_enforce "${2:-commit}" test "$1" ) 2>&1 ) \
     && E_RC=0 || E_RC=$?
 }
 FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
@@ -933,6 +937,367 @@ echo ".claude/pipeline-state.json" > .gitignore; git add "$INTEG_T" .gitignore
 for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
 real_commit "fix: x"; rc=$?
 [ "$rc" = "0" ] && pass "X15 marker 之後有 commit、測試在最後才 stage → 兩條真實 commit 都放行" || fail "X15 結果 rc=${rc}"
+
+echo ""
+echo "=== Y) repo 受不受管看 git config pre-commit-pipeline.mode，不看 .claude/（2026-11 盤點）==="
+# 舊規則是「有 .claude/ 目錄就管」。那個目錄 Claude Code 自己會建，蓋章腳本也會建，
+# 所以資料與簡報的 repo 被管、三個照常在 commit 的 repo 沒管、同一個 repo 主目錄擋而 worktree 不擋。
+# 開關住在 pipeline_enforce，但「兩支 guard 都真的走那裡」只有各跑一次才知道，所以每題兩層都驗。
+both_layers() {   # $1 = allow|block, $2 = 說明。BOTH_OUT 留兩層的輸出給後續斷言。
+  local want="$1" what="$2" ok=1 p_rc p_out
+  guard_run pretooluse "feat: x"; p_rc="$G_RC"; p_out="$G_OUT"
+  guard_run gitnative
+  BOTH_OUT="${p_out}"$'\n'"${G_OUT}"
+  if [ "$want" = "allow" ]; then
+    { [ "$p_rc" = "0" ] && [ "$G_RC" = "0" ]; } || ok=0
+  else
+    { [ "$p_rc" = "2" ] && [ "$G_RC" = "1" ]; } || ok=0
+  fi
+  [ "$ok" = "1" ] && pass "$what" || fail "${what}（pretooluse rc=${p_rc}、gitnative rc=${G_RC}）：${BOTH_OUT}"
+}
+
+# Y1 — 有 .claude/、沒設 mode、程式碼零個章 → 不管
+new_repo mode-unset
+git config --unset pre-commit-pipeline.mode
+add_lines app.py 5 A
+[ -d .claude ] && pass "Y1 前置條件：.claude/ 存在（舊規則下這個 repo 會被擋）" || fail "Y1 前置條件不成立"
+both_layers allow "Y1 沒設 mode → 兩層都放行，.claude/ 存在也一樣"
+bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
+if git commit -qm "feat: x" 2>/dev/null; then pass "Y1 真實 git commit 通過"; else fail "Y1 真實 git commit 被擋"; fi
+
+# Y2 — 明確設成 off → 不管
+new_repo mode-off
+git config pre-commit-pipeline.mode off
+add_lines app.py 5 A
+both_layers allow "Y2 mode=off → 兩層都放行"
+# 兩支 guard 為了省事會在讀到 off 時自己先離開，所以上一條就算入口沒在判斷也會綠。這條直接叫入口。
+enforce_run "feat: x"
+[ "$E_RC" = "0" ] && pass "Y2 直接叫 pipeline_enforce 也放行（開關在入口本身）" || fail "Y2 入口沒看開關（rc=${E_RC}）：$E_OUT"
+
+# Y3 — 設成 full、完全沒有 .claude/ → 照擋（舊規則下這裡會放行）
+new_repo mode-full-nodir
+rm -rf .claude
+add_lines app.py 5 A
+both_layers block "Y3 mode=full、沒有 .claude/ → 兩層都擋"
+printf '%s' "$BOTH_OUT" | grep -q "Missing markers" && pass "Y3 擋下的理由是缺章" || fail "Y3 訊息不對：$BOTH_OUT"
+bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
+if git commit -qm "feat: x" 2>/dev/null; then fail "Y3 真實 git commit 沒被擋"; else pass "Y3 真實 git commit 被擋"; fi
+
+# Y4 — 值打錯或是空的 → 擋，而且說是開關讀不懂（不能被讀成 off）
+for bad in fulll ""; do
+  new_repo "mode-bad-${bad:-empty}"
+  git config pre-commit-pipeline.mode "$bad"
+  add_lines app.py 5 A
+  both_layers block "Y4 mode=「${bad}」→ 兩層都擋"
+  printf '%s' "$BOTH_OUT" | grep -q "讀不懂" && pass "Y4 訊息說是開關讀不懂（mode=「${bad}」）" || fail "Y4 訊息不對：$BOTH_OUT"
+done
+
+# Y5 — worktree 沿用主 repo 的設定。worktree 裡沒有 .claude/，舊規則下不擋。
+new_repo mode-wt-main
+MAIN_REPO="$PWD"
+rm -rf "$WORK/mode-wt-linked"
+git worktree add -q "$WORK/mode-wt-linked" -b linked
+cd "$WORK/mode-wt-linked" || exit 1
+add_lines app.py 5 A
+[ ! -d .claude ] && pass "Y5 前置條件：worktree 裡沒有 .claude/" || fail "Y5 前置條件不成立"
+both_layers block "Y5 主 repo 設 full → worktree 兩層都擋"
+# 真實 commit：git 跑 hook 時會把 GIT_DIR 指到 worktree 自己的 gitdir，設定仍要讀到主 repo 那份。
+# 這是最常見的實際路徑（husky repo 的 worktree），直接叫 guard 的斷言測不到它。
+bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
+if git commit -qm "feat: x" 2>/dev/null; then fail "Y5 worktree 裡真實 git commit 沒被擋"; else pass "Y5 worktree 裡真實 git commit 被擋"; fi
+git -C "$MAIN_REPO" config pre-commit-pipeline.mode off
+both_layers allow "Y5 主 repo 改 off → worktree 跟著放行"
+if git commit -qm "feat: x" 2>/dev/null; then pass "Y5 改 off 後 worktree 裡真實 git commit 通過"; else fail "Y5 改 off 後真實 git commit 仍被擋"; fi
+
+# Y6 — 沒開 gate 的 repo，蓋章腳本什麼都不寫（以前會建 .claude/、改 .gitignore，然後這個 repo 就被管了）
+new_repo mark-off
+git config pre-commit-pipeline.mode off
+rm -rf .claude
+add_lines app.py 5 A
+out=$(bash "$MARK" review 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "0" ] && [ ! -e .claude ] && [ ! -e .gitignore ] && printf '%s' "$out" | grep -q "沒有開"; } \
+  && pass "Y6 off 的 repo 蓋章 → exit 0、說明原因、不建 .claude/ 也不動 .gitignore" \
+  || fail "Y6 rc=${rc} .claude=$([ -e .claude ] && echo 有 || echo 無) .gitignore=$([ -e .gitignore ] && echo 有 || echo 無)：$out"
+git config pre-commit-pipeline.mode full
+bash "$MARK" review >/dev/null 2>&1
+[ -s .claude/pipeline-state.json ] && pass "Y6 對照：改成 full 後同一個指令會寫章" || fail "Y6 對照組沒寫章，上一條沒測到東西"
+
+# Y7 — SessionStart 提示只對受管的 repo 說話
+new_repo status-hint
+add_lines app.py 5 A
+status_out() { env -u CLAUDE_PLUGIN_ROOT bash "$PLUGIN/hooks/session-pipeline-status.sh" 2>/dev/null; }
+# 輸出一律先收進變數再比對：`cmd | grep -q` 在 pipefail 下，grep 一找到就關閉管線，cmd 後面幾行
+# 寫不進去而收到 SIGPIPE，整條管線就算失敗（情境 X15 記過同一個坑）。
+SO=$(status_out)
+printf '%s' "$SO" | grep -q "will require" && pass "Y7 full：提示下次 commit 需要哪些步驟" || fail "Y7 full 沒提示：$SO"
+git config pre-commit-pipeline.mode off
+[ -z "$(status_out)" ] && pass "Y7 off：完全靜默" || fail "Y7 off 仍然說話：$(status_out)"
+git config pre-commit-pipeline.mode fulll
+SO=$(status_out)
+{ printf '%s' "$SO" | grep -q "讀不懂" && printf '%s' "$SO" | grep -q "會被擋"; } \
+  && pass "Y7 值打錯：先講 commit 會被擋" || fail "Y7 值打錯沒講：$SO"
+
+# Y8 — 只認 repo 自己的設定。全域設 full 不算：否則 ~/.gitconfig 一行就讓整台機器的 repo 受管，
+#      正是這個開關要結束的「意外受管」。反過來，repo 的 .git/config 用 include 帶進來的值要算。
+new_repo mode-global
+git config --unset pre-commit-pipeline.mode
+add_lines app.py 5 A
+printf '[pre-commit-pipeline]\n\tmode = full\n' > "$WORK/mode-full.cfg"
+[ "$(GIT_CONFIG_GLOBAL="$WORK/mode-full.cfg" git config --get pre-commit-pipeline.mode)" = "full" ] \
+  && pass "Y8 前置條件：合併後的設定讀得到全域的 full" || fail "Y8 前置條件不成立"
+GIT_CONFIG_GLOBAL="$WORK/mode-full.cfg" both_layers allow "Y8 全域設 full、repo 自己沒設 → 兩層都放行"
+git config include.path "$WORK/mode-full.cfg"
+both_layers block "Y8 mode 寫在 .git/config 的 include 裡 → 照樣受管"
+
+# Y9 — 值讀不懂時蓋章要失敗並說明。靜默成功的話 agent 以為章蓋好了，到 commit 才被擋。
+new_repo mark-bad
+git config pre-commit-pipeline.mode fulll
+rm -rf .claude
+add_lines app.py 5 A
+out=$(bash "$MARK" review 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "1" ] && [ ! -e .claude ] && printf '%s' "$out" | grep -q "讀不懂"; } \
+  && pass "Y9 值打錯 → 蓋章 exit 1、說明原因、不寫檔" || fail "Y9 rc=${rc}：$out"
+
+# Y10 — 安裝器：hook 接好了不等於有人守。沒開 gate 要提醒，值讀不懂要轉述，husky repo 也一樣
+#       （husky 那條路以前在看 mode 之前就說「已涵蓋」然後結束）。
+INS="$PLUGIN/scripts/install-git-hook.sh"
+new_repo ins-mode
+git config --unset pre-commit-pipeline.mode
+out=$(bash "$INS" 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "0" ] && [ -x .git/hooks/pre-commit ] && printf '%s' "$out" | grep -q "沒有開"; } \
+  && pass "Y10 沒設 mode：照裝並提醒沒開 gate" || fail "Y10 沒設 mode rc=${rc}：$out"
+bash "$INS" --uninstall >/dev/null 2>&1
+git config pre-commit-pipeline.mode fulll
+out=$(bash "$INS" 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "0" ] && [ -x .git/hooks/pre-commit ] && printf '%s' "$out" | grep -q "讀不懂"; } \
+  && pass "Y10 值打錯：照裝並轉述 lib 的說明" || fail "Y10 值打錯 rc=${rc}：$out"
+new_repo ins-husky
+git config --unset pre-commit-pipeline.mode
+mkdir -p .husky && touch .husky/pre-commit
+out=$(bash "$INS" 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "0" ] && printf '%s' "$out" | grep -q "沒有開" && ! printf '%s' "$out" | grep -q "涵蓋"; } \
+  && pass "Y10 husky repo 沒設 mode：不說已涵蓋，提醒沒開 gate" || fail "Y10 husky 沒設 rc=${rc}：$out"
+git config pre-commit-pipeline.mode full
+out=$(bash "$INS" 2>&1) || true
+printf '%s' "$out" | grep -q "涵蓋" && pass "Y10 husky repo 設了 full：說已涵蓋" || fail "Y10 husky full 的訊息不對：$out"
+
+# Y11 — 環境裡繼承來的 memo 變數不能代替判斷（以前任何非空值都等於 off，連亂值也是）
+new_repo mode-env
+add_lines app.py 5 A
+for v in off garbage; do
+  out=$(_PIPELINE_REPO_MODE="$v" bash "$PLUGIN/hooks/git-commit-msg-guard.sh" 2>&1) && rc=0 || rc=$?
+  [ "$rc" = "1" ] && pass "Y11 環境帶著 _PIPELINE_REPO_MODE=${v} → 不採信，照擋" || fail "Y11 ${v} 被採信了（rc=${rc}）：$out"
+done
+
+# Y12 — lib 本身載不進來時，沒要求受管的 repo 不能跟著被擋。git 層的 guard 對這台機器上每個
+#       husky repo 都會跑，而受不受管現在只有 lib 答得出來。
+BROKEN="$WORK/broken-plugin"
+rm -rf "$BROKEN" && cp -R "$PLUGIN" "$BROKEN"
+printf '\nif then (\n' >> "$BROKEN/scripts/pipeline-lib.sh"
+new_repo lib-broken
+git config --unset pre-commit-pipeline.mode
+add_lines app.py 5 A
+out=$(bash "$BROKEN/hooks/git-commit-msg-guard.sh" 2>&1) && rc=0 || rc=$?
+[ "$rc" = "0" ] && pass "Y12 lib 壞掉、repo 沒設 mode → 放行" || fail "Y12 不相干的 repo 被拖下水（rc=${rc}）：$out"
+git config pre-commit-pipeline.mode full
+out=$(bash "$BROKEN/hooks/git-commit-msg-guard.sh" 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = "1" ] && printf '%s' "$out" | grep -q "讀不到"; } \
+  && pass "Y12 lib 壞掉、repo 設 full → 擋下並說是 lib 讀不到" || fail "Y12 rc=${rc}：$out"
+
+# Y13 — 留著舊蓋章紀錄卻沒設 mode 的 repo：規則改成明講才管的那一刻它就沒人管了，要有東西出聲
+new_repo status-legacy
+git config --unset pre-commit-pipeline.mode
+echo '{}' > .claude/pipeline-state.json
+SO=$(status_out)
+printf '%s' "$SO" | grep -q "不管它" && pass "Y13 有舊蓋章紀錄、沒設 mode → 開場提示它現在沒人管" || fail "Y13 沒提示：$SO"
+git config pre-commit-pipeline.mode off
+[ -z "$(status_out)" ] && pass "Y13 明確設成 off → 不再提示" || fail "Y13 off 仍提示：$(status_out)"
+
+# Y14 — 環境裡有舊式的 GIT_CONFIG 時 git config --local 會拒絕執行；不能因此把沒設 mode 的 repo 擋下
+new_repo mode-gitconfig-env
+git config --unset pre-commit-pipeline.mode
+add_lines app.py 5 A
+GIT_CONFIG=/dev/null both_layers allow "Y14 環境有 GIT_CONFIG、repo 沒設 mode → 兩層都放行"
+
+# Y15 — PreToolUse 層要認得「在別的資料夾對受管 repo commit」的寫法。以前看錯 repo 頂多擋錯，
+#       現在不受管是預設，看錯就是放行。hook 從不受管的 repo 裡跑，目標是受管的那個。
+new_repo cwd-ungated
+git config --unset pre-commit-pipeline.mode
+UNGATED="$PWD"
+new_repo cwd-gated
+GATED="$PWD"
+add_lines app.py 5 A
+from_ungated() {   # $1 = 完整的指令字串
+  ( cd "$UNGATED" && jq -n --arg c "$1" '{tool_input:{command:$c}}' | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1 )
+}
+out=$(from_ungated "git -C $UNGATED commit -m \"feat: x\"") && rc=0 || rc=$?
+[ "$rc" = "0" ] && pass "Y15 前置條件：對不受管的 repo 下 git -C 照常放行" || fail "Y15 前置條件不成立（rc=${rc}）：$out"
+for c in "git -C $GATED commit -m \"feat: x\"" "(cd $GATED && git commit -m \"feat: x\")" \
+         "pushd $GATED && git commit -m \"feat: x\"" \
+         "git -c user.name=x -C $GATED -c commit.gpgsign=false commit -m \"feat: x\""; do
+  out=$(from_ungated "$c") && rc=0 || rc=$?
+  [ "$rc" = "2" ] && pass "Y15 ${c%% $GATED*} <受管 repo> … → 擋下" || fail "Y15 看錯 repo 而放行（rc=${rc}）：$c"
+done
+# 反方向：commit 訊息的「文字」長得像 git -C <路徑> commit 時不能被它帶走。hook 在受管的 repo 裡跑，
+# 訊息提到一個不是 repo 的資料夾與一個不受管的 repo；跟著走的話兩種都會變成放行。
+from_gated() { ( cd "$GATED" && jq -n --arg c "$1" '{tool_input:{command:$c}}' | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1 ); }
+NOT_REPO="$WORK/not-a-repo"; mkdir -p "$NOT_REPO"
+#   第一、二句：字樣在訊息中間，不在指令位置 → 不算。第三句：訊息裡有分號，字樣落在「指令位置」，
+#   但那個資料夾不是 git repo → 不跟過去（跟過去會走到「不是 repo 就放行」）。
+for c in "git commit -m \"feat: 說明 git -C $NOT_REPO commit 的行為\"" \
+         "git commit -m \"feat: 說明 git -C $UNGATED commit 的行為\"" \
+         "git commit -m \"feat: 先整理; git -C $NOT_REPO commit 之後再說\""; do
+  out=$(from_gated "$c") && rc=0 || rc=$?
+  [ "$rc" = "2" ] && pass "Y15 訊息裡提到 git -C ${c##*-C } → 不被帶走，照擋" || fail "Y15 被訊息文字帶去別的資料夾而放行（rc=${rc}）：$c"
+done
+
+echo ""
+echo "=== Z) 只有資料檔與文件 → 輕量級 gate（只要 review）==="
+# 完整 gate 的四步是為程式碼設計的。一份 csv、一個 docx 跑 simplify 與 security 沒有東西可看，
+# 結果只會是補勾。判定與純文件免審同一套：每個 staged 路徑都要落在允許的集合裡，且沒有指令類。
+needs() { printf '%s' "$1" | grep -q -- "- run $2"; }   # BLOCKED 報告有沒有要求某一步
+full_gate() {   # $1 = 預期 rc（PreToolUse 擋下是 2、直接叫 lib 是 1）, $2 = 實際 rc, $3 = 輸出, $4 = 說明
+  { [ "$2" = "$1" ] && needs "$3" /simplify && needs "$3" /verify-tests; } \
+    && pass "$4" || fail "${4}（rc=${2}）：$3"
+}
+
+# Z1 — 只有 csv、零個章 → 擋，但只要 review；蓋了 review 就過，兩層一致
+new_repo light-data
+stage_files data/prices.csv
+guard_run pretooluse "chore: 更新報價"
+{ [ "$G_RC" = "2" ] && needs "$G_OUT" /review && ! needs "$G_OUT" /simplify \
+    && ! needs "$G_OUT" /security-review && ! needs "$G_OUT" /verify-tests; } \
+  && pass "Z1 只有 csv、無章 → 擋，而且只要求 review" || fail "Z1 要求的步驟不對（rc=${G_RC}）：$G_OUT"
+bash "$MARK" review >/dev/null
+both_layers allow "Z1 蓋了 review → 兩層都放行"
+printf '%s' "$BOTH_OUT" | grep -q "輕量級" && pass "Z1 放行時說明走的是輕量級" || fail "Z1 沒印說明：$BOTH_OUT"
+
+# Z2 — csv 混一個 .py → 完整 gate（只蓋 review 不夠）
+new_repo light-mixed
+stage_files data/prices.csv
+add_lines app.py 3 A
+bash "$MARK" review >/dev/null
+guard_run pretooluse "chore: x"
+full_gate 2 "$G_RC" "$G_OUT" "Z2 csv 混程式碼 → 走完整 gate"
+
+# Z3 — csv 配一份 .md → 仍是輕量級
+new_repo light-with-docs
+stage_files data/prices.csv docs/notes.md
+bash "$MARK" review >/dev/null
+both_layers allow "Z3 csv 配文件、只有 review 章 → 放行"
+
+# Z4 — csv 配指令類 markdown → 完整 gate
+new_repo light-with-instr
+stage_files data/prices.csv skills/x/SKILL.md
+bash "$MARK" review >/dev/null
+guard_run pretooluse "chore: x"
+full_gate 2 "$G_RC" "$G_OUT" "Z4 csv 配 SKILL.md → 走完整 gate"
+
+# Z5 — index 只有 csv，但指令是 git commit -am：實際 commit 的內容不只 index → 完整 gate（同 T1）
+new_repo light-commit-all
+stage_files data/prices.csv
+bash "$MARK" review >/dev/null
+guard_run pretooluse "chore: x"
+[ "$G_RC" = "0" ] && pass "Z5 前置條件：一般的 git commit -m 走輕量級放行" || fail "Z5 前置條件不成立：$G_OUT"
+guard_run pretooluse "chore: x" "git commit -am"
+full_gate 2 "$G_RC" "$G_OUT" "Z5 git commit -am → 不走輕量級"
+
+# Z6 — json 不是資料檔。翻譯文案這類路徑只有 repo 自己知道是不是惰性的，全域清單不猜
+#      （repo 自己的清單是延後項，見 README「還沒有 repo 自己的清單」）。
+#      txt／yaml／html／toml 同理：requirements.txt 是依賴、config.yaml 是設定。純文件的情境是零個章，
+#      照樣會擋，所以有人把這些副檔名加進 light.paths 時，只有這裡會紅。
+for f in locales/zh-TW.json requirements.txt config/app.yaml site/index.html pyproject.toml; do
+  new_repo "light-not-data-$(echo "$f" | tr '/.' '--')"
+  stage_files "$f"
+  bash "$MARK" review >/dev/null
+  guard_run pretooluse "chore: x"
+  full_gate 2 "$G_RC" "$G_OUT" "Z6 只有 ${f}、只蓋 review → 走完整 gate"
+done
+
+# Z7 — 輕量級不跑 evidence：分支上先前的 commit 留下壞掉的 .tests，資料 commit 不該被它擋
+new_repo light-evidence
+add_lines app.py 5 A
+for s in simplify review verify-tests security; do bash "$MARK" "$s" >/dev/null; done
+break_evidence
+guard_run pretooluse "fix: x"
+[ "$G_RC" = "2" ] && pass "Z7 前置條件：同一份壞證據在完整 gate 會擋" || fail "Z7 前置條件不成立（rc=${G_RC}）：$G_OUT"
+git reset -q HEAD app.py && git checkout -q -- app.py 2>/dev/null || true
+stage_files data/prices.csv
+bash "$MARK" review >/dev/null
+guard_run pretooluse "fix: 資料修正"
+[ "$G_RC" = "0" ] && pass "Z7 只有 csv、fix 開頭的訊息 → 放行（不要求 regression、不查舊證據）" \
+  || fail "Z7 輕量級仍跑了 evidence（rc=${G_RC}）：$G_OUT"
+
+# Z8–Z10 — 設定不完整或讀不懂時往嚴格倒（enforce_run 是 W 組那個：訊息、gate、steps json）
+new_repo light-config
+stage_files data/prices.csv
+bash "$MARK" review >/dev/null
+enforce_run "chore: x"
+[ "$E_RC" = "0" ] && pass "Z8–Z10 前置條件：原設定下這份 diff 放行" || fail "Z8–Z10 前置條件不成立：$E_OUT"
+jq 'del(.gates.commit_light)' "$PLUGIN/pipeline-steps.json" > steps-nolightgate.json
+enforce_run "chore: x" commit "$PWD/steps-nolightgate.json"
+full_gate 1 "$E_RC" "$E_OUT" "Z8 gates 裡沒有 commit_light → 走完整 gate"
+jq 'del(.light)' "$PLUGIN/pipeline-steps.json" > steps-nolight.json
+enforce_run "chore: x" commit "$PWD/steps-nolight.json"
+full_gate 1 "$E_RC" "$E_OUT" "Z9 舊 JSON 沒有 light 鍵 → 走完整 gate"
+jq '.light.paths = [{"oops":1}, "*.csv"]' "$PLUGIN/pipeline-steps.json" > steps-lightnonstr.json
+enforce_run "chore: x" commit "$PWD/steps-lightnonstr.json"
+full_gate 1 "$E_RC" "$E_OUT" "Z10 light.paths 有非字串 → 不採信半份清單，走完整 gate"
+# Z11 — 只有在 gates 裡有輕量版的 gate 會被降級。別的 gate 名稱不能因為 diff 是資料檔就被換掉：
+#       訊息要指名原本那個名稱（'ship'），不是被接上 _light 之後的名稱。
+enforce_run "chore: x" ship
+{ [ "$E_RC" = "1" ] && printf '%s' "$E_OUT" | grep -q "unknown gate 'ship'"; } \
+  && pass "Z11 沒有輕量版的 gate → 不降級，未知 gate 照擋並指名" || fail "Z11 rc=${E_RC}：$E_OUT"
+
+# Z12 — PreToolUse 層在 git 動 index 之前就判斷，所以「這條指令會 commit index 以外的東西」要從
+#       指令字串認出來：--only 指名路徑、同一條指令裡先 git add 再 commit。index 只有 csv 加一個
+#       review 章，工作樹裡 app.py 有改動；這兩種寫法以前都被當成資料 commit 放行。
+new_repo light-index-moves
+stage_files data/prices.csv
+bash "$MARK" review >/dev/null
+echo "changed" >> app.py
+guard_run pretooluse "chore: x" "git commit --only app.py -m"
+full_gate 2 "$G_RC" "$G_OUT" "Z12 git commit --only <程式碼> → 不走輕量級"
+guard_run pretooluse "chore: x" "git add app.py && git commit -m"
+full_gate 2 "$G_RC" "$G_OUT" "Z12 git add <程式碼> && git commit → 不走輕量級"
+
+# Z13 — 把純文件免審關掉（docs_only.gates = []）是要文件走完整 gate。輕量級的允許集合含文件，
+#       但整個 commit 都是文件時不該由它接走：至少要有一個檔案真的是資料檔。
+new_repo light-docs-gate-off
+stage_files docs/notes.md
+bash "$MARK" review >/dev/null
+jq '.docs_only.gates = []' "$PLUGIN/pipeline-steps.json" > steps-nodocgate.json
+enforce_run "docs: x" commit "$PWD/steps-nodocgate.json"
+full_gate 1 "$E_RC" "$E_OUT" "Z13 關掉純文件免審後，純文件走完整 gate（不被輕量級接走）"
+
+# Z14 — repo 設成忽略 submodule 時，git diff 不會列出 staged 的 gitlink 變動。submodule 指標更新
+#       配一份 .md 不能因此被看成純文件。
+new_repo docs-gitlink
+git update-index --add --cacheinfo 160000,"$(git rev-parse HEAD)",vendor/lib
+PIPELINE_SKIP=1 git commit -qm "add gitlink" --no-verify
+git update-index --cacheinfo 160000,0123456789abcdef0123456789abcdef01234567,vendor/lib
+stage_files docs/guide.md
+git config diff.ignoreSubmodules all
+if [ -z "$(git diff --cached --name-only -- vendor)" ] \
+   && [ -n "$(git diff --cached --name-only --ignore-submodules=none -- vendor)" ]; then
+  pass "Z14 前置條件：這個設定下 git diff 看不到 staged 的 gitlink 變動"
+  guard_run pretooluse
+  { [ "$G_RC" = "2" ] && ! printf '%s' "$G_OUT" | grep -q "docs-only"; } \
+    && pass "Z14 gitlink 變動配 .md → 不算純文件，照擋" || fail "Z14 被當成純文件放行（rc=${G_RC}）：$G_OUT"
+else
+  echo "  · Z14 這個 git 版本在 diff.ignoreSubmodules=all 下仍列出 gitlink，情境不成立，略過"
+fi
+
+# Z15 — 樣式裡有反斜線時整份清單不採信（@tsv 會把它跳脫、read -r 不會還原，送進 git 的就不是原本
+#       的樣式；對指令類清單來說「比對不到」等於放寬），而且要說是設定檔的問題。
+new_repo rules-backslash
+stage_files docs/guide.md
+enforce_run "docs: x"
+[ "$E_RC" = "0" ] && pass "Z15 前置條件：原設定下純文件放行" || fail "Z15 前置條件不成立：$E_OUT"
+jq '.docs_only.instruction_paths += ["weird\\\\path"]' "$PLUGIN/pipeline-steps.json" > steps-backslash.json
+enforce_run "docs: x" commit "$PWD/steps-backslash.json"
+{ [ "$E_RC" = "1" ] && printf '%s' "$E_OUT" | grep -q "路徑清單讀不懂"; } \
+  && pass "Z15 樣式含反斜線 → 不豁免，並說明是 pipeline-steps.json 的清單讀不懂" || fail "Z15 rc=${E_RC}：$E_OUT"
 
 cd "$WORK" || exit 1
 echo ""

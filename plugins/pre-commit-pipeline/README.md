@@ -9,7 +9,9 @@ Commit 守門員 plugin。用 hook 機制強制驗證以下 skill 在 commit 前
 
 Hook 失敗會 block 並透過 stderr 告訴你該跑哪個 skill。補跑 + 用 `pipeline-mark-done` helper 寫 marker 後即可放行。
 
-**純文件的 commit 完全免章**（見下方「純文件免審」）。
+**只管明講要管的 repo**：`git config --local pre-commit-pipeline.mode full`，沒設就不管（見下方「哪些 repo 受管」）。
+
+**純文件的 commit 完全免章**（見下方「純文件免審」）；**只有資料檔與文件的 commit 只要 `review` 一章**（見下方「輕量級」）。
 
 原本還有一道 `/ship` gate，2026-09-23 移除，理由見下方「為什麼拿掉 /ship gate」。
 
@@ -18,7 +20,7 @@ Hook 失敗會 block 並透過 stderr 告訴你該跑哪個 skill。補跑 + 用
 PreToolUse hook 只在 Claude Code 內生效；Codex/Fugu/Conductor 不會跑它。為了讓 commit gate 對**所有 committer**（Claude、Codex、Fugu、Conductor、人手）都生效，真正的地板放在 **git 層**：
 
 - `~/.config/husky/init.sh` — husky v9.1 loader 在每個 husky repo 每次 hook 前都會 source 它。掛在 `pre-commit`（一定存在的 hook），呼叫 git-native guard。
-- `hooks/git-commit-msg-guard.sh` — git-native guard 本體。**只在 repo 有 `.claude/` 目錄時納管**（opt-in，別人的 repo 不受影響）。
+- `hooks/git-commit-msg-guard.sh` — git-native guard 本體。**只納管 `pre-commit-pipeline.mode` 設成 `full` 的 repo**（別人的 repo、沒設的 repo 都不受影響；見「哪些 repo 受管」）。
 - **單一清單**：`pipeline-steps.json` 是所有 gate step 的唯一 source of truth；`scripts/pipeline-lib.sh` 是共用 reader/evaluator。要加/減一道關卡只改 `pipeline-steps.json`。
 - **步驟有順序，綁定方式跟著順序走**：`gates` 陣列的順序就是步驟順序，`binding` 決定每個步驟的章怎麼算數。見下方「步驟順序與綁定規則」。
 - **防批次打勾（anti-gaming）**：2026-09-20 移除，理由見下方專節。
@@ -29,6 +31,54 @@ PreToolUse hook 只在 Claude Code 內生效；Codex/Fugu/Conductor 不會跑它
   - **husky repo 看的是 user hook 檔案，不是 `.husky/` 目錄**：husky loader 在該 hook 沒有對應 user 檔時會提前結束、根本不 source 全域 init，所以「有 `.husky/` 但沒有 `pre-commit`」的 repo 其實沒被涵蓋，仍需安裝。
   - 沒裝的話那個 repo 只剩 Claude PreToolUse hook 守著，而那層有兩個結構性限制：只在 Claude Code 內生效（Codex / Fugu / 人手 commit 沒守），且它必須從**命令字串**猜這是不是 commit —— 任何提到 `git commit` 的命令都會被誤攔，即使它根本不碰 git（實例：把一段解釋 commit gate 的說明餵給 `codex exec` 時被擋下）。從 git 自己觸發沒有這兩個問題。
 - 繞過：`PIPELINE_SKIP=1 git commit …`（通用）；`WIP:`/`backup:` 訊息前綴在拿得到訊息的層（Claude PreToolUse、或有 `.husky/commit-msg` 的 repo）也可繞過。
+
+## 哪些 repo 受管（`pre-commit-pipeline.mode`）
+
+```
+git config --local pre-commit-pipeline.mode full    # 這個 repo 的 commit 要過 gate
+git config --local pre-commit-pipeline.mode off     # 明講不管（跟沒設的效果一樣，差別只在看得出是決定過的）
+git config --local --unset pre-commit-pipeline.mode # 回到沒設
+```
+
+沒設就不管。
+值不是 `full` 也不是 `off`（打錯字、空字串）時兩層都**擋下**並說開關讀不懂，打錯字不能被讀成 `off`。
+這時 `WIP:`／`backup:` 前綴與 `PIPELINE_SKIP=1` 照常是出口（它們本來就排在 gate 之前）；另外 Claude 那一層是整條指令一起擋，所以修正指令要單獨執行，不能跟 `git commit` 寫在同一條。
+
+判定只有一份：`pipeline_repo_mode()`。
+`pipeline_enforce()` 套用它，兩支 guard 都只走 `pipeline_enforce()`，所以不會一層管一層不管。
+兩支 guard 在讀到乾淨的 `off` 時會自己先離開，那只是同一個判定的捷徑（不受管是最常見的情況，不必先解析指令）；讀不懂的值不走捷徑，照樣由 `pipeline_enforce()` 擋下。
+`pipeline-mark-done.sh`、SessionStart 提示、`install-git-hook.sh` 也都問同一個函式。
+
+**只認 repo 自己的設定**（`--local`，含它 include 進來的檔）。
+`git config --global pre-commit-pipeline.mode full` 不算數：否則 `~/.gitconfig` 一行就讓整台機器的 repo 受管，正是這個開關要結束的事。
+`git -c pre-commit-pipeline.mode=off commit` 也關不掉。
+所以確認時要用 `git config --local --get pre-commit-pipeline.mode`，不帶 `--local` 看到的是合併後的值。
+
+沒開 gate 的 repo 裡，`pipeline-mark-done.sh` 不寫任何東西（exit 0 並說明原因），SessionStart 的提示也不出現。
+一個例外：repo 留著以前的蓋章紀錄（`.claude/pipeline-state.json`）卻**完全沒設** mode 時，每次開 session 會提醒一行「這個 repo 現在沒人管」，直到有人把它設成 `full` 或 `off`。
+規則改成「明講才管」的那一刻，漏設的 repo 會無聲失去 gate，這則提示是唯一會出聲的地方。
+
+### 為什麼不再看 `.claude/` 目錄
+
+2026-11 以前的規則是「repo 根目錄有 `.claude/` 就管」。
+那個目錄不是誰選的：Claude Code 開 worktree、存本機設定時會自己建，`pipeline-mark-done.sh` 蓋章時也會建。
+2026-10-28 到 11-25 四週的盤點結果：
+
+- 一個以資料檔為主的 repo（82 個 commit，改到的檔案 8,308 個是 csv）和兩個簡報 repo 被管。
+- 三個四週內共 54 個 commit 的 repo 因為剛好沒有 `.claude/` 而完全沒管。
+- `.claude/` 沒進版控的 repo（五個），主 checkout 會擋、worktree 不擋。其中一個四週 16 個 commit 全在 worktree，一次流程都沒走。
+- 那個資料 repo 靠專案記憶裡一句「commit 用 `PIPELINE_SKIP=1`」在繞：64 次 commit 裡 38 次略過，沒讀到那條記憶的 session 另外走了 25 次完整流程。
+
+一個靠巧合決定範圍的 gate，擋到不該擋的地方時大家學到的是怎麼繞它。
+
+### 為什麼放 git config，不放工作樹裡的檔案
+
+- 同一個 repo 的所有 worktree 共用同一份 `.git/config`，不用推算主 checkout 在哪（bare repo、submodule、`--separate-git-dir` 都沒有例外要處理）。
+- 不出現在 `git status`，不會被 `git add -A` 帶進團隊的 repo。
+- 這是「這台機器上這個 repo 要不要管」的決定，本來就不該跟著 repo 走。
+
+代價是**另外 clone 一份的 repo 不會繼承設定**（worktree 會）。
+在暫存目錄 clone 一份來做事的 session 不受管，要管就在那份 clone 裡再設一次。
 
 ## 步驟順序與綁定規則
 
@@ -110,7 +160,7 @@ staged 的**每一個**路徑都命中 `docs_only.paths`、且**沒有**任何�
 test，舊的 `.tests` marker 也仍會要求它的證據檔案存在——那就等於沒豁免。短路只發生在「已經
 判定為純文件」之後，非純文件的 commit 沒有任何路徑能跳過 evidence。
 
-這個順序（豁免 → marker gate → evidence）住在 `pipeline_enforce()` 一個地方，兩支 guard 只呼叫
+這個順序（repo 開關 → 純文件豁免 → 完整或輕量 gate → marker → evidence）住在 `pipeline_enforce()` 一個地方，兩支 guard 只呼叫
 它、各自保留自己的 exit code 與後續建議。之前是三支各自照順序呼叫兩三個函式＋註解提醒，靠的是
 「記得」。兩層測試守著：情境 R 用 grep 斷言 `hooks/` 底下不再直接出現 `pipeline_eval_gate`／
 `pipeline_check_evidence`（擋「繞過單一入口」），S1–S3 則讓 evidence 真的執行並斷言三種結果
@@ -173,12 +223,83 @@ commit 成功」突然變紅。情境 Q15 現在守著這條。
 - **git 太舊（不支援 `:(exclude)`／`:(glob)`，< 1.9）也不豁免**。那種 git 會拒絕每一條
   pathspec，「沒有輸出」若被讀成「沒有非文件檔」，純程式碼的 commit 會被判成純文件並整個放行。
   退出碼檢查已經擋得住這條，開頭的 magic 探針是第二層。
-- **PreToolUse 層遇到 `-a`／`--amend`／`-i`／`-p`／尾隨 pathspec 時不豁免**。那一層在 git
-  之前執行、只看得到 index，而這些形式會把 index 以外的內容放進 commit：docs-only 的 index
-  加上 `git commit -am` 曾經讓帶著程式碼的 commit 整個免審。git-native 層看到的是 git 已經
-  更新過的 index，不受影響。
+- **PreToolUse 層遇到 `-a`／`--amend`／`-i`／`-o`（`--only`）／`-p`／`-- <pathspec>`、或同一條
+  指令裡先有 `git add`／`rm`／`mv`／`restore`／`reset`／`checkout` 這類會動 index 的子命令時不豁免**。
+  那一層在 git 之前執行、只看得到當下的 index，而這些形式會把 index 以外的內容放進 commit：
+  docs-only 的 index 加上 `git commit -am` 曾經讓帶著程式碼的 commit 整個免審。git-native 層
+  看到的是 git 已經更新過的 index，不受影響。**沒涵蓋**：不帶 `--` 的尾隨路徑
+  （`git commit -m x app.py`），見「刻意接受的缺口」。
+- **repo 設成忽略 submodule 也照樣看得到 gitlink 的變動**（每個探針都帶
+  `--ignore-submodules=none`）。否則 submodule 指標更新配一份 `.md` 會被看成純文件。
+- **樣式含反斜線、tab 或換行時整份清單不採信**，並印一行說明是 `pipeline-steps.json` 的清單
+  讀不懂。這類字元經過 `@tsv` 與 `read -r` 之後會變形，對指令類清單來說「比對不到」等於放寬。
 
-情境 T1–T5 守著這五條，每一條都做過突變驗證。
+情境 T1–T5、Z12、Z14、Z15 守著這幾條，每一條都做過突變驗證。
+
+## 輕量級（`light`）
+
+staged 的**每一個**路徑都落在「文件＋資料檔」裡、且**沒有**指令類檔案時，`commit` gate 改用 `commit_light` 評估：只要 `review` 一章。
+只要混進一個不在集合裡的檔案，就照完整四步走。
+
+允許的集合是兩份清單的聯集：
+
+| 來源 | 內容 |
+|---|---|
+| `docs_only.paths` | markdown 與惰性素材（跟純文件免審同一份） |
+| `light.paths` | `*.csv` `*.tsv` `*.xlsx` `*.xls` `*.docx` `*.pptx` `*.eml` |
+
+輕量版靠名字對應：`gates.commit_light` 就是 `commit` 的輕量版。
+`gates` 裡沒有 `<名字>_light` 的 gate 不會被降級，所以打錯的 gate 名稱仍然照「未知 gate」擋下。
+
+降級時 stderr 會印一行說明走的是哪個 gate、需要哪些步驟。
+
+### 為什麼要有這一級
+
+完整 gate 的四步是為程式碼設計的。
+一份 csv、一個 docx 交給 simplify 與 security 沒有東西可看，要求了也只會得到補勾，而補勾的章不帶任何訊號（跟純文件免審的理由相同）。
+留下 `review` 是因為資料改錯了一樣會出事，值得有一步在看。
+
+### 清單為什麼這麼窄
+
+`*.json` `*.yaml` `*.toml` `*.txt` `*.html` 都**不在**全域清單裡。
+它們在多數 repo 是設定、依賴清單或產品本身：`docs/verification/config.yaml` 驅動 evidence 規則，`requirements.txt` 是依賴，`.html` 在簡報 repo 是簡報、在產品 repo 是程式。
+整個 repo 都不是軟體的，用 `mode off`。
+
+### 還沒有 repo 自己的清單（延後項）
+
+2026-11 盤點時，受管的 repo 四週內沒有任何一個 commit 命中全域這七種副檔名。
+那四週裡「不是程式邏輯卻跑了全套」的 commit 是翻譯文案的 json（4 次）和版本號加 CHANGELOG（6 次），兩者都要靠 repo 自己宣告路徑才分得出來：只有 repo 知道 `messages/*.json` 是文案不是設定。
+
+第一版做過 `git config pre-commit-pipeline.lightPath`，review 時拿掉了，理由是它放錯地方：
+
+- 「這個路徑是惰性的」是 repo 內容的事實，對每一份 clone 都一樣；放在不進版控的 git config，同一個 repo 會一份走輕量、一份走完整。`mode` 放 git config 的理由（這台機器要不要管）套不到它身上。
+- 它是放寬 gate 的設定，卻不會出現在任何 diff 裡，也沒有人會 review 到。
+
+要做的時候放進版控裡的檔案（Roadmap B 指名的 `docs/verification/config.yaml`，或 repo 根一個專屬小檔）。
+那樣改清單的 commit 自己會走完整 gate。
+`_pipeline_staged_fits` 已經收任意多個允許樣式，接上去只是多讀一份清單；要注意的是樣式必須是不帶 magic 的 git pathspec（見下一節），而那份 YAML 目前由語意相反的 `rx()` 在讀。
+
+### 這一級自己的防線
+
+- **指令類照擋**：判定與純文件免審走同一個函式（`_pipeline_staged_fits`）、讀同一次設定（`_pipeline_load_path_rules`），兩邊對「什麼是指令檔」不可能不一致。
+- **會 commit index 以外內容的指令不降級**：`PIPELINE_NO_DOCS_EXEMPT` 的檢查住在 `_pipeline_staged_fits` 裡，那是唯一把「index 裡有什麼」翻成「可以放寬」的地方，所以純文件免審、輕量級、以及之後任何新的放寬層級都自動吃到。PreToolUse 層認得哪些寫法、認不出哪一種，見「豁免自己的防線」與「刻意接受的缺口」第 11 點。
+- **至少要有一個檔案真的是資料檔**：允許集合裡有文件，是為了讓 csv 可以跟它的說明一起 commit。整個 commit 都是文件時由純文件免審決定，不由輕量級接走；否則把純文件免審關掉（`docs_only.gates = []`）想讓文件走完整 gate，結果會是只要一個章。
+- **樣式只能是不帶 magic 的 pathspec**：它們會被接上 `:(exclude)`，而 `:(exclude):(glob)x` 不會報錯、只是什麼都不排除。
+- **設定讀不懂就走完整 gate**：`light.paths` 有非字串、`gates` 裡沒有 `commit_light`，都不會變成「不用審」。
+- **只降有輕量版的 gate**：別的 gate 名稱不會因為 diff 是資料檔就被換掉。
+
+### 不跑 evidence（刻意的缺口）
+
+`commit_light` 不在 `evidence_gates` 裡。
+它唯一的步驟是 review，這一輪沒有新的 `tests` 章；跑 evidence 的話，檢查的會是同一條分支上先前 commit 留下的 `.tests`，`fix(data): …` 會被要求補一個跟資料無關的 regression test。
+代價：資料檔如果剛好落在 repo 的 `layers.external_sources.paths` 底下，live 檢查不會被要求。
+那份路徑比對走的是 `pipeline_check_evidence()` 裡另一套 matcher（見 Roadmap B），要補就得先收斂兩套 matcher。
+
+### 跟 Roadmap B 的 `path_classes` 的關係
+
+這次**沒有**把三份路徑清單合成一份。
+合併要同時處理 exclude 與 magic 的組合、`:(glob)` 會改變既有樣式的意思、以及 Python `rx()` 那套語意相反的 matcher，每一項都能讓閘門靜默變寬。
+輕量級只新增一份 `light.paths`，並把「讀清單」與「判斷 staged 是否都在集合內」收成兩個共用函式，讓純文件免審與輕量級先共用同一套實作；清單本身的合併仍記在 Roadmap B。
 
 ## 為什麼拿掉 /ship gate
 
@@ -239,8 +360,8 @@ cache 都會擋；docs-only 的 staged diff 則本來就豁免。）把 cache �
 
 - **`skills/verify-tests/`** — 新 skill。分析 staged diff 判斷該跑哪些 unit / integration / e2e 測試。
 - **`hooks/pre-commit-guard.sh`** — 攔 git commit，3-marker 檢查。`WIP:` / `wip:` / `backup:` 開頭的 commit message 自動放行。
-- **`hooks/session-pipeline-status.sh`** — SessionStart 靜默提示，dirty diff + stale marker 才印一行。
-- **`scripts/pipeline-mark-done.sh`** — Claude 跑完 skill 後手動呼叫，寫 marker 進 `.claude/pipeline-state.json`。
+- **`hooks/session-pipeline-status.sh`** — SessionStart 靜默提示。只對開了 gate 的 repo 說話，dirty diff + stale marker 才印一行；另外兩種情況不看 repo 乾不乾淨：mode 讀不懂（commit 會被擋），以及留著舊蓋章紀錄卻沒設 mode（提醒它現在沒人管）。
+- **`scripts/pipeline-mark-done.sh`** — Claude 跑完 skill 後手動呼叫，寫 marker 進 `.claude/pipeline-state.json`。在沒開 gate 的 repo 不寫任何東西。
 - **`scripts/install-git-hook.sh`** — 讓沒有 husky 的 repo 也在 git 層受管（`--uninstall` 反安裝）。不覆蓋既有 hook。
 - **`scripts/promote-plugin.sh`** — 在 worktree 改完後上線：併進主 checkout ＋ 同步 plugin cache ＋ 自我驗證（見下方「上線」）。
 - **`tests/gate-scenarios.sh`** — 閘門判定的情境測試（見下方「測試」）。
@@ -347,6 +468,27 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
 7. **變動量只看行數，不看性質**：30 行的核心邏輯改寫和 30 行的字串常數變動一樣計。要分辨性質
    就得真的理解程式碼，那是 agent 的工作，不是 hook 的工作（hook 內有 120 秒預算，且不能 spawn
    agent CLI）。
+8. **開關是 agent 自己改得動的**：`git config pre-commit-pipeline.mode off` 是一行指令，
+   跟 `PIPELINE_SKIP=1` 一樣擋不住有心繞過的 agent。這個 plugin 從來不是 anti-gaming 機制（見「為什麼
+   拿掉 5 秒批次規則」）；誰可以改這個設定是行為規則的事（`~/.agents/AGENTS.md` 那條「不得自行繞過
+   gate」要把它列進去），hook 擋不住。gate 自己的訊息只說「由使用者決定」，不教人設 off。
+9. **輕量級的判定只看副檔名**：一份改了公式的 xlsx 和一份改了數字的 xlsx 一樣只要 review。
+   兩種情況特別薄：(a) 被程式讀取的資料檔，例如 `tests/fixtures/*.csv`、seed 資料、定價或權限
+   對照表，改它可以讓紅的測試變綠，而輕量級不要求 `tests` 章；(b) xlsx／xls／docx／pptx 是
+   二進位檔，`git diff` 只印 `Binary files differ`，`review` 那一步實際上看不到內容。要收的話是加
+   一份「命中就不降級」的目錄清單，那是政策決定，而且又是一份路徑清單（Roadmap B）。
+10. **另外 clone 的副本不繼承 mode**（worktree 會）。見「哪些 repo 受管」。
+11. **PreToolUse 層靠讀指令字串判斷兩件事，都有讀不到的寫法**（git-native 層都不受影響，所以
+    受影響的是只靠 PreToolUse 的受管 repo，也就是沒有 husky、也沒跑過 `install-git-hook.sh` 的）：
+    - *這條指令 commit 的是不是只有 index 裡的東西*：不帶 `--` 的尾隨路徑
+      （`git commit -m x app.py`）認不出來。要分辨「路徑」和「某個旗標的參數」得真的解析指令，
+      猜錯會讓所有用 heredoc 寫訊息的 commit 失去豁免。
+    - *這條指令對哪個 repo commit*：認得開頭的 `cd`／`pushd`（含括號裡的）與 `git -C <路徑>`；
+      指令中段才出現的 `cd`、放在變數裡的路徑認不出來，會退回工具的 cwd。
+      反方向也防了兩層：commit 訊息的文字長得像 `git -C <路徑> commit` 時，只有落在指令位置
+      （字串開頭，或緊接 `;` `&` `|` `(`）而且那個路徑真的是 git repo 才會跟過去。剩下的縫是
+      訊息裡帶分號、後面又剛好寫了一個不受管 repo 的路徑。
+      不受管是預設之後，看錯 repo 的結果是放行。
 
 ## 測試
 
@@ -416,6 +558,34 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | X13 | integration 指向被修的原始碼、`openapi.spec.yaml`、`tests/fixtures/`、`tests/helpers.ts`；`./` 開頭的路徑 | 擋下（不是測試檔）；CLI 去掉 `./` |
 | X14 | 刪掉既有測試 | 不算有動到，擋下 |
 | X15 | marker 之後有 WIP commit，測試在最後的 fix commit 才 stage（兩條真實 commit 路徑） | 放行（第一版的 `git diff \| grep -q` 會因 SIGPIPE＋pipefail 誤擋） |
+| Y1 | 有 `.claude/` 但沒設 mode，程式碼零個章 | 兩層都放行，真實 commit 通過 |
+| Y2 | mode=off，程式碼零個章 | 兩層都放行；直接叫 `pipeline_enforce` 也放行（開關在入口本身，不只在 guard 的捷徑） |
+| Y3 | mode=full、完全沒有 `.claude/` | 兩層都擋，真實 commit 被擋 |
+| Y4 | mode 打錯字／空字串 | 兩層都擋，訊息說開關讀不懂（不能被讀成 off） |
+| Y5 | 主 repo 設 full，在沒有 `.claude/` 的 worktree 裡 commit；主 repo 改 off | 擋／放行，兩層與真實 commit（hook 裡的 `GIT_DIR` 指向 worktree 自己的 gitdir）都一致 |
+| Y6 | 在 off 的 repo 蓋章 | exit 0、說明原因、不建 `.claude/`、不動 `.gitignore`；改 full 後同一個指令會寫章 |
+| Y7 | SessionStart 提示：full／off／值打錯 | 提示／靜默／先講 commit 會被擋 |
+| Y8 | 全域設 full、repo 自己沒設；mode 寫在 `.git/config` 的 include 裡 | 放行（只認 repo 自己的設定）／受管 |
+| Y9 | mode 打錯時蓋章 | exit 1、說明原因、不寫檔 |
+| Y10 | 安裝器：沒設 mode／值打錯／husky repo 沒設／husky repo 設 full | 照裝並提醒／照裝並轉述說明／不說已涵蓋並提醒／說已涵蓋 |
+| Y11 | 環境繼承來的 `_PIPELINE_REPO_MODE=off` 或亂值 | 不採信，照擋 |
+| Y12 | `pipeline-lib.sh` 語法壞掉：repo 沒設 mode／設 full | 放行（不拖累不相干的 repo）／擋下並說是 lib 讀不到 |
+| Y13 | 留著舊蓋章紀錄卻沒設 mode；明確設成 off | 開場提示它現在沒人管／不提示 |
+| Y14 | 環境有舊式 `GIT_CONFIG`、repo 沒設 mode | 兩層都放行 |
+| Y15 | hook 在不受管的資料夾裡跑，指令是 `git -C <受管 repo> commit`（含前後夾著 `-c k=v`）／`(cd … && …)`／`pushd … && …` | 都擋（認得目標 repo） |
+| Y15 | hook 在受管的 repo 裡跑，commit 訊息的文字提到 `git -C <別的資料夾> commit`（訊息中間、或分號後面接一個不是 repo 的資料夾） | 不被帶走，照擋 |
+| Z1 | 只有 csv、零個章；蓋了 review | 擋且只要求 review；兩層都放行並印說明 |
+| Z2／Z4 | csv 混 `.py`／csv 配 `SKILL.md` | 完整 gate |
+| Z3 | csv 配 `.md`，只有 review 章 | 放行 |
+| Z5 | index 只有 csv，指令是 `git commit -am` | 完整 gate（同 T1） |
+| Z6 | 只有 json／`requirements.txt`／yaml／html／toml，只蓋 review | 都走完整 gate（這些不是資料檔） |
+| Z7 | 分支上留著壞掉的 `.tests`，資料 commit 用 `fix:` 訊息 | 放行（輕量級不跑 evidence）；同一份壞證據在完整 gate 會擋 |
+| Z8–Z10 | `gates` 沒有 `commit_light`／沒有 `light` 鍵／`light.paths` 有非字串 | 都走完整 gate |
+| Z11 | 對沒有輕量版的 gate 名稱送資料 commit | 不降級，未知 gate 照擋並指名原本的名稱 |
+| Z12 | index 只有 csv，指令是 `git commit --only app.py`／`git add app.py && git commit` | 完整 gate |
+| Z13 | `docs_only.gates = []`，staged 只有 `.md`，只蓋 review | 完整 gate（純文件不被輕量級接走） |
+| Z14 | `diff.ignoreSubmodules=all`，staged 是 gitlink 變動配一份 `.md` | 不算純文件，照擋 |
+| Z15 | `instruction_paths` 多一個含反斜線的樣式 | 不豁免，並說明是清單讀不懂 |
 
 ## 上線（在 worktree 改完之後）
 
@@ -423,14 +593,23 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 bash <這個外掛>/scripts/promote-plugin.sh
 ```
 
-併進主 checkout ＋ rsync 進 `~/.claude/plugins/cache/…`（Claude Code 的 PreToolUse 層讀的是
-cache 副本，而它在 git 之前就擋——不同步的話會變成 git 層新規則、Claude 內舊規則）＋ 印出兩處
-`pipeline-lib.sh` 的 SHA256 確認一致 ＋ 用主 checkout 的版本重跑情境測試。會先印出要做什麼並等你
-輸入 `yes`（非互動請設 `PROMOTE_ASSUME_YES=1`）。
+四步，順序是 **cache 先、main 後**：把 worktree 的內容 rsync 進 `~/.claude/plugins/cache/…`
+（Claude Code 的 PreToolUse 層讀的是 cache 副本）→ 印出兩處 `pipeline-lib.sh` 的 SHA256 確認一致
+→ 用 worktree 的版本重跑情境測試 → 都通過才把分支併進主 checkout（git 層與蓋章腳本讀的是它）。
+會先印出要做什麼並等你輸入 `yes`（非互動請設 `PROMOTE_ASSUME_YES=1`）。
 
-驗證發生在 cache 已經被換掉**之後**，所以它擋不住壞版本上線——腳本改成先把 cache 備份起來，
-雜湊不符／檔案有 drift／情境測試沒過時還原回去並明講「已還原」。`tests/promote-scenarios.sh`
-的 P7 就在驗這條路徑。
+驗證發生在 cache 已經被換掉**之後**，所以先把 cache 備份起來，雜湊不符／檔案有 drift／情境測試
+沒過時還原回去並明講「已還原」。那時主 checkout 還沒動，兩邊都停在舊版。
+`tests/promote-scenarios.sh` 的 P7 就在驗這條路徑。
+
+**為什麼是這個順序（2026-11 調整，原本先合併再同步）**：兩份副本不一致時，只有一個方向相容。
+
+- *cache 新、main 舊*：新 guard 擋下，agent 去跑主 checkout 的舊蓋章腳本，章照樣寫得出來。
+- *main 新、cache 舊*：舊 guard 照舊規則擋下（例如「有 `.claude/` 就管」），新蓋章腳本在沒開
+  gate 的 repo 不寫章，章永遠補不齊，出口只剩 `PIPELINE_SKIP=1`。
+
+原本的順序會經過第二種狀態，而且驗證失敗時只還原 cache、不退回已經 fast-forward 的 main，
+不一致就留在那裡。squash merge 之後手動同步時也一樣：**先 rsync 進 cache，再 pull 主 checkout**。
 
 > 2026-10-26 的「舊工作狀態檔作廢」讓閘門在 rebase／reset／改分支名時變嚴，但進行中的 session 不受影響：
 > 舊版 mark-done 寫的 marker 沒有 `branch`，只走祖先判定，同一條分支上照常有效。
@@ -438,6 +617,12 @@ cache 副本，而它在 git 之前就擋——不同步的話會變成 git 層�
 > **這支腳本的前提**：2026-09-20 這次的改動只會讓閘門**變寬**，且新舊 state 格式雙向相容，
 > 所以上線時間點不必避開進行中的 session。**日後若改成更嚴的規則，這個假設不成立**——那時要先
 > 確認沒有 session 正卡在 commit 中途，或改成分階段上線。
+>
+> **2026-11 的「repo 明確開關」就是不成立的那一種**：新規則下沒設 `pre-commit-pipeline.mode` 的 repo
+> 一律不管，所以上線**之前**要先在每個該管的 repo 設好 `full`，否則它們會在上線那一刻靜默失去 gate。
+> 順序是：各 repo 先設 mode（舊規則不讀它，沒有副作用）→ 再跑這支腳本。反過來，以前在 worktree 裡
+> 不受管的 repo（`.claude/` 沒進版控的那些）設了 `full` 之後會開始被擋，進行中的 session 下一次 commit
+> 就會遇到。state 格式沒有變。
 
 ## Roadmap（已知延後項，回來改時看這裡）
 
@@ -465,7 +650,9 @@ cache 副本，而它在 git 之前就擋——不同步的話會變成 git 層�
     `docs_only`（要不要審）、以及 `pipeline_check_evidence()` 讀專案 `docs/verification/config.yaml`
     的 `layers.*.paths`（要不要證據）。三套問的是不同政策問題，但分類本身應該只有一份：
     `path_classes: {doc, asset, instruction}`，各政策選自己要的集合。這樣「markdown 不等於文件」
-    這種教訓只需要修一個地方（目前修了兩次）。
+    這種教訓只需要修一個地方（目前修了兩次）。2026-11 加輕量級時多了第四份（`light.paths`），
+    但它與 `docs_only` 已共用同一次讀取與同一個判定函式；還沒收進來的是 drift 的排除清單與
+    evidence 的 `layers.*.paths`（理由見「輕量級」一節的最後一段）。
   - **而且兩套 matcher 語意相反**：drift 與 docs_only 走 git pathspec，evidence 走
     `pipeline_check_evidence()` 裡的 Python `rx()`。同一個字串在兩邊意思不同——`*.md` 在 git
     命中 `docs/a.md`、在 `rx()` 不命中；`**/skills/**` 在 git 不加 `:(glob)` 命中不到頂層、在

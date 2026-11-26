@@ -32,6 +32,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/pipeline-lib.sh"
 
+# A repo that is not gated has nothing to tick. This script used to write there
+# anyway, and the .claude/ it created was itself the old opt-in signal — one
+# stray tick put a repo under the gate for good. Exit 0: an agent ticking out of
+# habit has done nothing wrong, it just has nothing to do here.
+pipeline_repo_mode || exit 1
+# Outside a git repo the mode is "off" too, but that case keeps its own error
+# further down ("Not in a git repo"), hence the repo-root test.
+if [ -n "$_PIPELINE_REPO_ROOT" ] && [ "$_PIPELINE_REPO_MODE" != "full" ]; then
+  echo "pipeline-mark-done: 這個 repo 沒有開 commit gate（git config pre-commit-pipeline.mode 沒設或是 off），不需要蓋章，也沒有寫入任何東西。" >&2
+  echo "  要開：git config --local pre-commit-pipeline.mode full" >&2
+  exit 0
+fi
+
 # `regression` — the fix-commit regression-backfill fields. These previously
 # had NO CLI: the gate demanded .tests.regression.test but nothing could write
 # it, so agents reverse-engineered pipeline-lib.sh and hand-edited the state

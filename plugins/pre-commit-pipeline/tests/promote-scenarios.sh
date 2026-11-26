@@ -95,10 +95,11 @@ out=$(run_promote); rc=$?
 cache_untouched && pass "cache 未被動過（失敗發生在同步之前）" || fail "cache 已被換掉"
 
 echo ""
-echo "=== P7) 同步後驗證失敗 → cache 還原成同步前的內容 ==="
+echo "=== P7) 同步後驗證失敗 → cache 還原成同步前的內容，main 沒被動過 ==="
 new_sandbox rollback
-# 讓第 4 步失敗：要上線的分支本身帶著一支必定失敗的情境測試。ff 會成功、cache 會被
-# 換掉，然後第 4 步跑主 checkout 的版本時才失敗 —— 這正是需要還原的那條路徑。
+# 讓第 3 步失敗：要上線的分支本身帶著一支必定失敗的情境測試。cache 會被換掉，然後跑
+# worktree 的版本時才失敗 —— 這正是需要還原的那條路徑。合併排在最後，所以 main 還沒動：
+# 原本的順序是先合併，失敗時 cache 還原了、main 卻停在新版，兩邊不一致。
 printf '#!/usr/bin/env bash\necho "forced failure"\nexit 1\n' \
   > "$WT/plugins/pre-commit-pipeline/tests/gate-scenarios.sh"
 ( cd "$WT" && git add -A && PIPELINE_SKIP=1 git commit -qm "壞掉的測試" --no-verify ) >/dev/null
@@ -106,6 +107,7 @@ out=$(run_promote); rc=$?
 [ "$rc" != "0" ] && pass "測試失敗 → 非 0 退出" || fail "測試失敗卻報成功"
 cache_untouched && pass "cache 已還原（sentinel 還在）" || fail "壞版本留在 cache 裡"
 printf '%s' "$out" | grep -q "還原" && pass "訊息明講已還原" || fail "沒說有還原：$(printf '%s' "$out" | tail -3)"
+main_has_change && fail "驗證沒過，main 卻已經併進去了（兩邊不一致）" || pass "main 未被動過（合併排在驗證之後）"
 
 echo ""
 echo "=== P8) cache 不存在 → 略過同步但不失敗 ==="

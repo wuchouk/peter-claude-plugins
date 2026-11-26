@@ -22,9 +22,33 @@ MSG_FILE="${1:-}"
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
 [ -z "$REPO_ROOT" ] && exit 0   # not a git repo — nothing to guard
 
-# Opt-in by convention: only guard repos that participate in the pipeline,
-# i.e. those with a .claude/ directory. Random/cloned repos are never blocked.
-[ -d "$REPO_ROOT/.claude" ] || exit 0
+LIB="$(cd "$(dirname "$0")" && pwd)/../scripts/pipeline-lib.sh"
+# This guard runs for EVERY husky repo on the machine, and whether a repo is
+# gated is now a question only the lib can answer. If the lib itself cannot be
+# loaded (a half-written file, conflict markers after a pull), that must not
+# take down repos that never asked to be gated: ask git directly, and let
+# "nothing set" (exit 1) through. This is a fallback for a missing lib only —
+# the judgement itself stays in pipeline_repo_mode.
+# `bash -n` first: sourcing a file with a syntax error does not return, it ends
+# this shell on the spot (exit 2), so the check has to happen before the source.
+# shellcheck source=/dev/null
+if ! bash -n "$LIB" 2>/dev/null || ! . "$LIB" || ! command -v pipeline_enforce >/dev/null 2>&1; then
+  _mode_rc=0
+  git -C "$REPO_ROOT" config --local --includes --get pre-commit-pipeline.mode >/dev/null 2>&1 || _mode_rc=$?
+  [ "$_mode_rc" -eq 1 ] && exit 0
+  echo "[pre-commit-pipeline(git)] BLOCKED — 讀不到 ${LIB}（檔案壞了或不存在），無法判斷這次 commit。" >&2
+  echo "  plugin 修好之前要存檔：PIPELINE_SKIP=1 git commit -m \"...\"" >&2
+  exit 1
+fi
+_PIPELINE_REPO_ROOT="$REPO_ROOT"   # resolved above; spares the lib a second rev-parse
+
+# Whether this repo is gated is ONE judgement, pipeline_repo_mode (git config
+# pre-commit-pipeline.mode), and pipeline_enforce applies it. Random/cloned repos
+# never set it and are never blocked; the line below is a shortcut to that same
+# judgement so they leave before the WIP notice can print into a repo that has
+# nothing to do with the pipeline. Only a clean "off" leaves — a value that
+# cannot be read falls through and pipeline_enforce blocks on it.
+pipeline_repo_mode 2>/dev/null && [ "$_PIPELINE_REPO_MODE" = "off" ] && exit 0
 
 # WIP escape hatch — first non-comment line starts with WIP:/wip:/backup:
 if [ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ]; then
@@ -35,13 +59,9 @@ if [ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ]; then
   fi
 fi
 
-LIB="$(cd "$(dirname "$0")" && pwd)/../scripts/pipeline-lib.sh"
-# shellcheck source=/dev/null
-. "$LIB"
-
-# pipeline_enforce owns the order (docs-only exemption → marker gate → evidence
-# hard-check). At pre-commit stage MSG_FILE is empty, so the fix-commit
-# regression check is a no-op there; the evidence_required check still applies.
+# pipeline_enforce owns the order (documented there). At pre-commit stage
+# MSG_FILE is empty, so the fix-commit regression check is a no-op there; the
+# evidence_required check still applies.
 COMMIT_MSG_FIRSTLINE=$(head -1 "$MSG_FILE" 2>/dev/null || true)
 if ! pipeline_enforce "commit" "pre-commit-pipeline(git)" "$COMMIT_MSG_FIRSTLINE"; then
   echo "To save incomplete work without the pipeline, bypass with:" >&2

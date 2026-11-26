@@ -15,12 +15,12 @@ SESSION_HOOK="$PLUGIN/hooks/session-pipeline-status.sh"
 MARK="$PLUGIN/scripts/pipeline-mark-done.sh"
 
 D="/tmp/pipeline-postrestart-$$"
-# .claude/ 是納管的 opt-in 條件（pre-commit-guard.sh 與 git-commit-msg-guard.sh 檢查它）。
-# 少了它整個工作區不受 commit gate 管，前兩個 case 會拿到
-# exit 0 而不是預期的擋下 —— 這支腳本從 opt-in 條件加入後就一直在 Test 2 紅著，
-# 沒人跑也就沒人發現（和 Test 3/5 是同一類漏更新）。
+# 納管條件是 git config pre-commit-pipeline.mode=full（pipeline_enforce 讀它）。
+# 少了它整個工作區不受 commit gate 管，前兩個 case 會拿到 exit 0 而不是預期的擋下。
+# .claude/ 只是給下面手寫 state 的 case 一個放檔案的地方，跟納管與否無關。
 mkdir -p "$D/.claude" && cd "$D"
 git init -q
+git config pre-commit-pipeline.mode full
 echo "v1" > app.py
 git add app.py
 
@@ -133,8 +133,8 @@ echo "=== Test 10: pipeline-mark-done.sh 的寫入路徑 ==="
 # 這四項之前零覆蓋：Test 3/5 雖然呼叫 mark-done，但斷言只看 guard 的 exit code，
 # 從沒讀過寫出來的 state 檔，所以把 merge 改成直接覆寫、或整個不寫欄位，測試都全綠。
 MD="$D/markdone"
-mkdir -p "$MD/.claude" && cd "$MD" && git init -q . \
-  && git config user.email t@t && git config user.name t
+mkdir -p "$MD" && cd "$MD" && git init -q . \
+  && git config user.email t@t && git config user.name t && git config pre-commit-pipeline.mode full
 echo one > f.txt && git add f.txt && PIPELINE_SKIP=1 git commit -q -m "init" --no-verify
 echo two >> f.txt && git add f.txt
 bash "$MARK" simplify > /dev/null
@@ -175,10 +175,13 @@ echo "=== Test 11-18: 非-husky repo 的 git hook installer ==="
 # 這幾個要各自獨立的 repo（安裝狀態不同），所以不用上面那個共用工作區。
 INS="$PLUGIN/scripts/install-git-hook.sh"
 ID="/tmp/pipeline-installer-$$"
-mkrepo() { mkdir -p "$ID/$1" && cd "$ID/$1" && git init -q . && git config user.email t@t && git config user.name t; }
+mkrepo() {   # 受管的 repo：靠 mode=full，不靠 .claude/（這幾個 case 都沒有那個目錄）
+  mkdir -p "$ID/$1" && cd "$ID/$1" && git init -q . && git config user.email t@t && git config user.name t \
+    && git config pre-commit-pipeline.mode full
+}
 
 # 11 — 全新 repo：安裝 → 重複安裝要 idempotent → 真的擋得住未跑 pipeline 的 commit
-mkrepo plain && mkdir -p .claude && echo x > a.txt && git add a.txt
+mkrepo plain && echo x > a.txt && git add a.txt
 bash "$INS" >/dev/null
 [ -x .git/hooks/pre-commit ] && pass "installer 裝上 pre-commit hook" || fail "hook 沒被建立"
 out=$(bash "$INS" 2>&1 || true)
@@ -191,7 +194,7 @@ bash "$INS" --uninstall >/dev/null
 [ -f .git/hooks/pre-commit ] && fail "uninstall 後 hook 還在" || pass "uninstall 移除乾淨"
 
 # 13 — 既有 hook 絕不覆蓋（靜默蓋掉別人的 hook 比不裝還糟）
-mkrepo existing && mkdir -p .claude .git/hooks
+mkrepo existing && mkdir -p .git/hooks
 printf '#!/bin/sh\necho "someone elses hook"\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 rc=0; err=$(bash "$INS" 2>&1 >/dev/null) || rc=$?
 grep -q "someone elses hook" .git/hooks/pre-commit && pass "既有 hook 內容未被動過" || fail "既有 hook 被覆蓋了"
@@ -199,7 +202,7 @@ grep -q "someone elses hook" .git/hooks/pre-commit && pass "既有 hook 內容�
 [[ "$err" == *"要納管的話"* ]] && pass "印出手動合併指引" || fail "沒有指引: $err"
 
 # 14 — husky repo 且有 user hook：已被 ~/.config/husky/init.sh 涵蓋，裝了會跑兩遍
-mkrepo husky && mkdir -p .claude .husky && touch .husky/pre-commit
+mkrepo husky && mkdir -p .husky && touch .husky/pre-commit
 out=$(bash "$INS" 2>&1 || true)
 [[ "$out" == *"已由"* ]] && pass "husky repo（有 user hook）正確跳過" || fail "husky repo 沒跳過: $out"
 [ -f .git/hooks/pre-commit ] && fail "husky repo 不該被裝 hook" || pass "husky repo 未安裝 hook"
@@ -207,13 +210,13 @@ out=$(bash "$INS" 2>&1 || true)
 # 15 — 有 .husky/ 但沒有 user hook：husky loader 在該 hook 沒有 user 檔時會提前
 #      結束、根本不 source 全域 init，所以這種 repo 其實沒被涵蓋，必須安裝。
 #      只看目錄存在會誤判成「已涵蓋」而讓它裸奔。
-mkrepo husky_empty && mkdir -p .claude .husky
+mkrepo husky_empty && mkdir -p .husky
 out=$(bash "$INS" 2>&1 || true)
 { [[ "$out" == *"仍需安裝"* ]] && [ -x .git/hooks/pre-commit ]; } \
   && pass "有 .husky/ 但無 user hook → 判定未涵蓋並安裝" || fail "誤判為已涵蓋: $out"
 
 # 16 — core.hooksPath：git 只從那裡讀 hook，寫到 .git/hooks 等於白裝
-mkrepo hookspath && mkdir -p .claude myhooks && git config core.hooksPath myhooks
+mkrepo hookspath && mkdir -p myhooks && git config core.hooksPath myhooks
 bash "$INS" >/dev/null 2>&1
 [ -x myhooks/pre-commit ] && pass "安裝到 core.hooksPath 指定的目錄" || fail "沒裝進 hooksPath"
 [ -f .git/hooks/pre-commit ] && fail "誤裝進 .git/hooks" || pass "未誤裝進 .git/hooks"
@@ -222,7 +225,7 @@ git commit -q -m "feat: x" 2>/dev/null && fail "hooksPath 情境下沒擋住" ||
 
 # 17 — 標記碰撞：他人的 hook 剛好含有本工具的標記字串。靠標記判斷所有權會
 #      (a) install 誤報已安裝而實際沒有 guard、(b) uninstall 刪掉別人的檔案。
-mkrepo collide && mkdir -p .claude .git/hooks
+mkrepo collide && mkdir -p .git/hooks
 printf '#!/bin/sh\n# pre-commit-pipeline gate\necho "actually someone elses"\n' > .git/hooks/pre-commit
 chmod +x .git/hooks/pre-commit
 out=$(bash "$INS" 2>&1 >/dev/null || true)
@@ -232,7 +235,7 @@ grep -q "actually someone elses" .git/hooks/pre-commit \
   && pass "標記碰撞時 uninstall 不刪他人 hook" || fail "他人 hook 被刪除"
 
 # 18 — guard 失蹤時必須 fail closed。一個靜默消失的 gate 比會抱怨的危險得多。
-mkrepo failclosed && mkdir -p .claude && bash "$INS" >/dev/null 2>&1
+mkrepo failclosed && bash "$INS" >/dev/null 2>&1
 grep -q '\$HOME' .git/hooks/pre-commit && fail "stub 內留了 \$HOME（換 HOME 就找不到 guard）" \
   || pass "stub 內寫死絕對路徑"
 sed -i '' 's#^_g=.*#_g="/nonexistent/guard.sh"#' .git/hooks/pre-commit

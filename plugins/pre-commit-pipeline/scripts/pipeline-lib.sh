@@ -8,6 +8,8 @@
 #   pipeline_step_help <step> <mark>  → human help line ({MARK} replaced by <mark>), or "" if none
 #   pipeline_step_binding <step>      → "round" or "content" (default)
 #   pipeline_round_drift              → "<floor_lines> <ratio_percent> <max_lines>"
+#   pipeline_repo_mode                → sets _PIPELINE_REPO_MODE to "full" or "off" (git config pre-commit-pipeline.mode)
+#   pipeline_enforce <gate> <label> [msg] → the one entry point the guards call
 #
 # Resolution of the JSON path: <plugin_root>/pipeline-steps.json, where plugin_root
 # is two levels up from this script (scripts/ -> plugin root).
@@ -15,6 +17,14 @@
 _PIPELINE_LIB_SRC="${BASH_SOURCE[0]:-${0}}"
 _PIPELINE_LIB_DIR="$(cd "$(dirname "$_PIPELINE_LIB_SRC")" && pwd)"
 PIPELINE_STEPS_JSON="${PIPELINE_STEPS_JSON:-$(dirname "$_PIPELINE_LIB_DIR")/pipeline-steps.json}"
+
+# Per-process memos. Cleared on load so a value inherited from the environment
+# can never stand in for a decision: `_PIPELINE_REPO_MODE=anything git commit`
+# used to read as "off", and an inherited _PL_RULES_LOADED=1 skipped the rule
+# load with empty lists. A caller that already knows the repo root sets
+# _PIPELINE_REPO_ROOT AFTER sourcing (the guards do).
+unset _PIPELINE_REPO_ROOT _PIPELINE_REPO_MODE _PIPELINE_REPO_MODE_UNSET \
+      _PIPELINE_MAGIC_OK _PL_RULES_LOADED _PL_RULES_WARNED
 
 _pipeline_require_json() {
   if [ ! -f "$PIPELINE_STEPS_JSON" ]; then
@@ -143,6 +153,173 @@ _pipeline_pathspec_magic_ok() {
   [ "$_PIPELINE_MAGIC_OK" = "1" ]
 }
 
+# pipeline_repo_mode
+#   Is this repo under the gate? Sets _PIPELINE_REPO_MODE to "full" or "off",
+#   once per process. Callers read the variable rather than `$(pipeline_repo_mode)`
+#   for the reason given at _pipeline_repo_root: a command substitution is a
+#   subshell, and the memo (this one and the repo root's) would not survive it.
+#
+#   The answer is the repo's own `git config --local pre-commit-pipeline.mode`.
+#   Not set → off: a repo is gated because someone said so, never by accident.
+#   The earlier rule was "has a .claude/ directory", and Claude Code creates that
+#   directory on its own (worktrees, local settings), as does pipeline-mark-done —
+#   so a data-only repo and two slide repos were gated while three active repos
+#   were not, and a repo whose .claude/ is untracked was gated in its main checkout
+#   but not in any worktree (2026-11 audit, README §哪些 repo 受管).
+#
+#   git config rather than a file in the work tree: it is shared by every
+#   worktree of the repo with no path arithmetic, never shows up in `git status`,
+#   and cannot be committed into a team repo by a stray `git add -A`.
+#
+#   A value that is neither full nor off returns 1 with the reason on stderr, and
+#   the callers block. A typo must not read as "off". That outcome is not
+#   memoised, so every caller in the process gets the failure, not a stale value.
+#
+#   Scope is the repo's own config only (`--local`, with its includes): a
+#   `--global` value does not count, or one line in ~/.gitconfig would gate every
+#   repo on the machine — the accident this switch exists to end. `git -c` and
+#   GIT_CONFIG_COUNT cannot override it either. _PIPELINE_REPO_MODE_UNSET=1 marks
+#   "off because nothing was set", which the SessionStart hint uses to tell a
+#   forgotten repo from a decided one.
+pipeline_repo_mode() {
+  case "${_PIPELINE_REPO_MODE:-}" in full|off) return 0 ;; esac
+  local value="" rc=0 shown=""
+  _PIPELINE_REPO_MODE=""; _PIPELINE_REPO_MODE_UNSET=""
+  _pipeline_repo_root
+  if [ -z "$_PIPELINE_REPO_ROOT" ]; then _PIPELINE_REPO_MODE=off; return 0; fi
+  # A legacy GIT_CONFIG in the environment makes `git config --local` refuse to
+  # run ("only one config file at a time"), which would block every repo here,
+  # including ones that never set the mode.
+  value=$(unset GIT_CONFIG; git -C "$_PIPELINE_REPO_ROOT" config --local --includes --get pre-commit-pipeline.mode 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 1 ]; then   # 1 = key not set
+    _PIPELINE_REPO_MODE=off; _PIPELINE_REPO_MODE_UNSET=1
+    return 0
+  fi
+  if [ "$rc" -eq 0 ] && { [ "$value" = "full" ] || [ "$value" = "off" ]; }; then
+    _PIPELINE_REPO_MODE="$value"
+    return 0
+  fi
+  # The value goes to stderr and, through the SessionStart hint, into an agent's
+  # context. Echo it only when it is a short plain token.
+  case "$value" in
+    "")                   shown="是空的" ;;
+    *[!A-Za-z0-9._-]*)    shown="含有不認得的字元，內容略" ;;
+    *) if [ "${#value}" -le 40 ]; then shown="是「${value}」"; else shown="太長，內容略"; fi ;;
+  esac
+  {
+    echo "[pre-commit-pipeline] git config pre-commit-pipeline.mode 讀不懂（值${shown}，git 回傳 ${rc}）；只認 full 或 off。"
+    echo "  修好之前這個 repo 的 commit 都會被擋。要不要管這個 repo 由使用者決定；修正指令請單獨執行，"
+    echo "  不要跟 git commit 寫在同一條（整條會先被擋下）：git config --local pre-commit-pipeline.mode full"
+  } >&2
+  return 1
+}
+
+# _pipeline_load_path_rules
+#   Reads every path list that can make a commit lighter than a code commit into
+#   _PL_* — docs_only (gates / paths / instruction_paths) and light.paths. One
+#   read per process, so the docs-only exemption and the light gate can never
+#   disagree about what an instruction file is.
+#
+#   Returns 1 on ANY read failure, and the callers then grant nothing. A partial
+#   read is the dangerous one: @tsv aborts mid-stream on a bad element, and if it
+#   died before the instruction patterns the list would look empty. A failed
+#   read is not memoised, so the second caller fails the same way.
+#   A key that is absent (an older pipeline-steps.json) just leaves its list empty.
+_pipeline_load_path_rules() {
+  [ "${_PL_RULES_LOADED:-}" = "1" ] && return 0
+  _pipeline_require_json || return 1
+  local jq_out jq_rc=0 kind value
+  jq_out=$(jq -r '(.docs_only // {}) as $d | (.light // {}) as $l
+                  | ((($d.gates? // [])[] | ["docgate", .]),
+                     (($d.paths? // [])[] | ["doc", .]),
+                     (($d.instruction_paths? // [])[] | ["instr", .]),
+                     (($l.paths? // [])[] | ["light", .]))
+                  | map(if type == "string" and (test("[\\\\\t\r\n]") | not) then .
+                        else error("unusable pattern") end)
+                  | @tsv' "$PIPELINE_STEPS_JSON" 2>/dev/null) || jq_rc=$?
+  # A backslash, tab or newline in a pattern is refused with the non-strings:
+  # @tsv would escape it and `read -r` below would not undo that, so the pattern
+  # reaching git would be a different one. For instruction_paths a pattern that
+  # stops matching is a relaxation.
+  if [ "$jq_rc" -ne 0 ]; then
+    # Say so once. Without this a docs-only commit suddenly needs four markers
+    # and nothing on screen mentions the config file.
+    [ "${_PL_RULES_WARNED:-}" = "1" ] || echo "[pre-commit-pipeline] pipeline-steps.json 的 docs_only／light 路徑清單讀不懂（有非字串，或樣式含反斜線／控制字元）；這次不套用純文件免審與輕量級，照完整 gate 走。" >&2
+    _PL_RULES_WARNED=1
+    return 1
+  fi
+
+  _PL_DOC_GATES=(); _PL_DOCS=(); _PL_INSTR=(); _PL_LIGHT=()
+  while IFS=$'\t' read -r kind value; do
+    [ -n "$value" ] || continue
+    case "$kind" in
+      docgate) _PL_DOC_GATES+=("$value") ;;
+      doc)     _PL_DOCS+=("$value") ;;
+      instr)   _PL_INSTR+=("$value") ;;
+      light)   _PL_LIGHT+=("$value") ;;
+    esac
+  done <<< "$jq_out"
+  _PL_RULES_LOADED=1
+  return 0
+}
+
+# _pipeline_staged_fits <allowed pathspec>...
+#   0 = the staged diff is non-empty, every staged path matches one of the allowed
+#   patterns, and none is an instruction file (_PL_INSTR — markdown that IS the
+#   agent's instructions is code here). When the instruction files were the only
+#   thing in the way, they are left in _PL_INSTR_HITS so the caller can name them.
+#
+#   This is the ONE place that turns "what the index holds" into "the gate may
+#   relax", so every guard on that step lives here and no caller can forget one.
+#   EVERY failure returns 1: "the command errored" must never read as "found
+#   nothing objectionable" — that is how a pure-code commit gets waved through.
+#
+#   The allowed patterns must be plain pathspecs: they are turned into
+#   `:(exclude)<pattern>`, and a pattern that already carries magic would make
+#   git exclude nothing without complaining.
+_pipeline_staged_fits() {
+  _PL_INSTR_HITS=""
+  [ "$#" -gt 0 ] || return 1
+  # The caller can say "this command commits more than the index holds" (git
+  # commit -a / --amend / pathspec — see pre-commit-guard.sh). Then nothing the
+  # index shows is grounds for relaxing anything. The variable is named after
+  # the docs-only exemption, its first user; it covers the light gate as well.
+  [ "${PIPELINE_NO_DOCS_EXEMPT:-}" = "1" ] && return 1
+  _pipeline_repo_root
+  local repo_root="$_PIPELINE_REPO_ROOT"
+  [ -n "$repo_root" ] || return 1
+  # An old git rejects every :(exclude)/:(glob) pathspec below; without this the
+  # rejections all look like "nothing matched" and the gate turns itself off.
+  _pipeline_pathspec_magic_ok || return 1
+
+  # Ask the cheap question first: is there ANY staged path outside the allowed
+  # set? One git call, and it answers the common case (a normal code commit)
+  # without counting anything. `:(exclude)` is the same idiom the drift excludes use.
+  #
+  # --ignore-submodules=none on every probe: `diff.ignoreSubmodules=all`, or
+  # `submodule.<name>.ignore=all` in a committed .gitmodules, hides a staged
+  # gitlink from `git diff`. A submodule bump next to one .md would then read as
+  # a docs-only commit. The flag overrides both settings.
+  local -a probe=(); local p
+  for p in "$@"; do probe+=(":(exclude)$p"); done
+  local out git_rc=0
+  out=$(cd "$repo_root" && git -c core.quotePath=false diff --cached --name-only --ignore-submodules=none -- . "${probe[@]}" 2>/dev/null) || git_rc=$?
+  [ "$git_rc" -eq 0 ] || return 1
+  [ -z "$out" ] || return 1
+  # An empty staged diff fits nothing; let the normal path handle it.
+  out=$(cd "$repo_root" && git diff --cached --name-only --ignore-submodules=none 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+
+  if [ "${#_PL_INSTR[@]}" -gt 0 ]; then
+    git_rc=0
+    out=$(cd "$repo_root" && git -c core.quotePath=false diff --cached --name-only --ignore-submodules=none -- "${_PL_INSTR[@]}" 2>/dev/null) || git_rc=$?
+    [ "$git_rc" -eq 0 ] || return 1
+    _PL_INSTR_HITS="$out"
+    [ -z "$out" ] || return 1
+  fi
+  return 0
+}
+
 # pipeline_docs_only_exempt <gate> <label>
 #   Returns 0 when this staged diff needs no markers at all: every path matches
 #   docs_only.paths and none matches docs_only.instruction_paths, for a gate
@@ -157,85 +334,70 @@ _pipeline_pathspec_magic_ok() {
 #   No docs_only key (an older pipeline-steps.json) → never exempt.
 pipeline_docs_only_exempt() {
   local gate="$1" label="${2:-pre-commit-pipeline}"
-  _pipeline_require_json || return 1
-  # The caller can say "this command reaches beyond the index, do not exempt"
-  # (git commit -a / --amend / pathspec — see pre-commit-guard.sh).
-  [ "${PIPELINE_NO_DOCS_EXEMPT:-}" = "1" ] && return 1
+  _pipeline_load_path_rules || return 1
+  case " ${_PL_DOC_GATES[*]-} " in *" $gate "*) ;; *) return 1 ;; esac
+  [ "${#_PL_DOCS[@]}" -gt 0 ] || return 1
 
-  # EVERY failure below returns 1 (no exemption). This function decides whether
-  # to switch the gate OFF, so "the command errored" must never read as "found
-  # nothing objectionable" — that is how a pure-code commit gets waved through.
-  local jq_out jq_rc=0
-  jq_out=$(jq -r '(.docs_only // {}) as $d
-                  | ((($d.gates? // [])[] | ["gate", .]),
-                     (($d.paths? // [])[] | ["doc", .]),
-                     (($d.instruction_paths? // [])[] | ["instr", .]))
-                  | map(if type == "string" then . else error("non-string pattern") end)
-                  | @tsv' "$PIPELINE_STEPS_JSON" 2>/dev/null) || jq_rc=$?
-  # A partial read is the dangerous one: @tsv aborts mid-stream on a bad element,
-  # and if it died before the instruction patterns, the list looks empty.
-  [ "$jq_rc" -eq 0 ] || return 1
-
-  local -a docs_ps instr_ps
-  local kind value gate_ok=0
-  docs_ps=(); instr_ps=()
-  while IFS=$'\t' read -r kind value; do
-    case "$kind" in
-      gate)  [ "$value" = "$gate" ] && gate_ok=1 ;;
-      doc)   [ -n "$value" ] && docs_ps+=("$value") ;;
-      instr) [ -n "$value" ] && instr_ps+=("$value") ;;
-    esac
-  done <<< "$jq_out"
-  [ "$gate_ok" -eq 1 ] || return 1
-  [ "${#docs_ps[@]}" -gt 0 ] || return 1
-
-  _pipeline_repo_root
-  local repo_root="$_PIPELINE_REPO_ROOT"
-  [ -n "$repo_root" ] || return 1
-  # An old git rejects every :(exclude)/:(glob) pathspec below; without this the
-  # rejections all look like "nothing matched" and the gate turns itself off.
-  _pipeline_pathspec_magic_ok || return 1
-
-  # Ask the cheap question first: is there ANY staged path that is not docs?
-  # One git call, and it answers the common case (a normal code commit) without
-  # counting anything. `:(exclude)` is the same idiom the drift excludes use.
-  local -a probe=(); local p
-  for p in "${docs_ps[@]}"; do probe+=(":(exclude)$p"); done
-  local non_docs git_rc=0
-  non_docs=$(cd "$repo_root" && git -c core.quotePath=false diff --cached --name-only -- . "${probe[@]}" 2>/dev/null) || git_rc=$?
-  [ "$git_rc" -eq 0 ] || return 1
-  [ -z "$non_docs" ] || return 1
-  # An empty staged diff is not a docs-only change; let the normal path handle it.
-  local staged_any
-  staged_any=$(cd "$repo_root" && git diff --cached --name-only 2>/dev/null) || return 1
-  [ -n "$staged_any" ] || return 1
-
-  local instr_files=""
-  if [ "${#instr_ps[@]}" -gt 0 ]; then
-    git_rc=0
-    instr_files=$(cd "$repo_root" && git -c core.quotePath=false diff --cached --name-only -- "${instr_ps[@]}" 2>/dev/null) || git_rc=$?
-    [ "$git_rc" -eq 0 ] || return 1
-  fi
-  if [ -z "$instr_files" ]; then
+  if _pipeline_staged_fits "${_PL_DOCS[@]}"; then
     echo "[$label] docs-only staged diff — gate skipped（沒有任何檔案落在 docs_only.paths 之外）" >&2
     return 0
   fi
   # Every path is docs-shaped, but some of it is the agent's own instructions,
   # which are code as far as this gate is concerned. Say which.
-  {
-    echo "[$label] 注意：這次不算純文件（所以不免審），因為這些檔屬於指令類"
-    echo "（docs_only.instruction_paths）："
-    printf '%s\n' "$instr_files" | head -5 | sed 's/^/  - /'
-  } >&2
+  if [ -n "$_PL_INSTR_HITS" ]; then
+    {
+      echo "[$label] 注意：這次不算純文件（所以不免審），因為這些檔屬於指令類"
+      echo "（docs_only.instruction_paths）："
+      printf '%s\n' "$_PL_INSTR_HITS" | head -5 | sed 's/^/  - /'
+    } >&2
+  fi
   return 1
 }
 
+# pipeline_light_applies <gate> <label>
+#   Returns 0 when this staged diff carries no code at all — only data files and
+#   docs — so the caller can evaluate "<gate>_light" instead of <gate>.
+#   pipeline_enforce() calls it after the docs-only exemption, so "all docs"
+#   never reaches here.
+#
+#   The light form of a gate is found by name: `gates.commit_light` is the light
+#   form of `commit`. A gate with no such entry has no light form, which is also
+#   why an unknown gate name is still reported as unknown rather than downgraded.
+#
+#   Allowed paths = docs_only.paths + light.paths. Instruction files disqualify
+#   the commit exactly as they do for docs-only, and so does everything else
+#   _pipeline_staged_fits refuses. Anything unreadable means "full gate".
+pipeline_light_applies() {
+  local gate="$1" label="${2:-pre-commit-pipeline}" steps=""
+  _pipeline_load_path_rules || return 1
+  [ "${#_PL_LIGHT[@]}" -gt 0 ] || return 1
+  steps=$(pipeline_gate_steps "${gate}_light" 2>/dev/null | tr '\n' ' ') || return 1
+  [ -n "$steps" ] || return 1
+
+  _pipeline_staged_fits ${_PL_DOCS[@]+"${_PL_DOCS[@]}"} "${_PL_LIGHT[@]}" || return 1
+  # At least one staged path has to BE a data file. Docs are in the allowed set
+  # only so that a csv may travel with its notes; a commit of docs alone is the
+  # docs-only exemption's call. Without this, switching that exemption off
+  # (docs_only.gates = []) to send docs through the full gate would quietly land
+  # them here with one marker instead.
+  local data_hit=""
+  data_hit=$(cd "$_PIPELINE_REPO_ROOT" && git diff --cached --name-only --ignore-submodules=none -- "${_PL_LIGHT[@]}" 2>/dev/null) || return 1
+  [ -n "$data_hit" ] || return 1
+  echo "[$label] 這次只有資料檔與文件 — 走輕量級 gate ${gate}_light（步驟：${steps% }），不要求其他章與 evidence" >&2
+  return 0
+}
+
 # pipeline_enforce <gate> <label> [commit_msg]
-#   The one entry point the guards call. Owns the ORDER — docs-only exemption,
-#   then the marker gate, then the evidence check — so that "the exemption must
-#   skip evidence too" is a property of this function instead of something three
-#   separate guards have to remember. Returns 0 to allow, 1 to block; each guard
-#   keeps its own exit code and its own follow-up advice.
+#   The one entry point the guards call. Owns the ORDER — is this repo gated at
+#   all, docs-only exemption, full or light gate, the marker gate, then the
+#   evidence check — so that "the exemption must skip evidence too" is a property
+#   of this function instead of something three separate guards have to
+#   remember. Returns 0 to allow, 1 to block; each guard keeps its own exit code
+#   and its own follow-up advice.
+#
+#   The repo switch lives here rather than in the guards for the same reason:
+#   when each guard carried its own `[ -d .claude ] || exit 0`, nothing made the
+#   two layers agree, and mark-done and the SessionStart hint did not ask at all.
 #
 #   evidence_gates (pipeline-steps.json) says where the evidence hard-check
 #   applies — commit only, matching what the guards did before they shared an
@@ -244,7 +406,15 @@ pipeline_docs_only_exempt() {
 #   the evidence rules off everywhere.
 pipeline_enforce() {
   local gate="$1" label="${2:-pre-commit-pipeline}" msg="${3:-}" want=""
+  if ! pipeline_repo_mode; then
+    echo "[$label] BLOCKED — 這個 repo 的 gate 開關讀不懂（見上面兩行），修好之前不放行。" >&2
+    return 1
+  fi
+  [ "$_PIPELINE_REPO_MODE" = "full" ] || return 0
   pipeline_docs_only_exempt "$gate" "$label" && return 0
+  # From here on `gate` may be the light one; the evidence_gates lookup below
+  # reads the same variable, which is what keeps evidence off a data-only commit.
+  pipeline_light_applies "$gate" "$label" && gate="${gate}_light"
   pipeline_eval_gate "$gate" "$label" || return 1
   want=$(jq -r --arg g "$gate" \
     'if (.evidence_gates | type) == "array" then (if (.evidence_gates | index($g)) then "yes" else "no" end) else "yes" end' \

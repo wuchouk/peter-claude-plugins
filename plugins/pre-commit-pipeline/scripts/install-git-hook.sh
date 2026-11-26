@@ -95,8 +95,35 @@ fi
 # husky v9 的 loader（.husky/_/h）在該 hook 沒有對應 user hook 檔時會提前
 # 結束，根本不會 source ~/.config/husky/init.sh —— 那種 repo 其實沒有被涵蓋，
 # 需要安裝。
+#
+# guard 只納管 pre-commit-pipeline.mode 設成 full 的 repo，所以「hook 接好了」不等於「有人守」。
+# 這個判斷要排在 husky 的提早結束之前：husky repo 是多數，也是最容易漏設 mode 的一群，
+# 對它們說「已涵蓋」而實際上每個 commit 都放行，比什麼都不說還糟。
+# 走 lib 的同一個判定：值打錯字時 guard 會擋下每個 commit，那時該轉述 lib 的說明，不是說「會放行」。
+# shellcheck source=/dev/null
+. "$SCRIPT_DIR/pipeline-lib.sh"
+MODE_STATE=full
+if ! pipeline_repo_mode; then
+  MODE_STATE=unreadable   # lib 已經把原因印到 stderr
+elif [ "$_PIPELINE_REPO_MODE" != "full" ]; then
+  MODE_STATE=off
+fi
+mode_reminder() {
+  case "$MODE_STATE" in
+    unreadable) echo "  mode 修好之前，這個 repo 的 commit 都會被擋。" >&2 ;;
+    off)
+      echo "install-git-hook: 提醒 —— 這個 repo 沒有開 commit gate（pre-commit-pipeline.mode 沒設或是 off），guard 會直接放行。"
+      echo "  要開始納管：git config --local pre-commit-pipeline.mode full" ;;
+  esac
+}
+
 if [ -f "$REPO_ROOT/.husky/pre-commit" ] || [ -f "$REPO_ROOT/.husky/commit-msg" ]; then
-  echo "install-git-hook: 這是 husky repo 且有 user hook，已由 ~/.config/husky/init.sh 涵蓋 —— 不需安裝。"
+  if [ "$MODE_STATE" = "full" ]; then
+    echo "install-git-hook: 這是 husky repo 且有 user hook，已由 ~/.config/husky/init.sh 涵蓋 —— 不需安裝。"
+  else
+    echo "install-git-hook: 這是 husky repo 且有 user hook，hook 已由 ~/.config/husky/init.sh 接好 —— 不需安裝。"
+    mode_reminder
+  fi
   exit 0
 fi
 if [ -d "$REPO_ROOT/.husky" ]; then
@@ -110,11 +137,8 @@ if [ ! -x "$GUARD" ]; then
   exit 1
 fi
 
-# guard 只納管有 .claude/ 的 repo（opt-in）。沒有的話裝了也不會生效，先講清楚。
-if [ ! -d "$REPO_ROOT/.claude" ]; then
-  echo "install-git-hook: 提醒 —— 這個 repo 沒有 .claude/ 目錄，guard 依約定會直接放行。"
-  echo "  hook 仍會安裝，等你之後建立 .claude/ 就會自動開始納管。"
-fi
+# 沒開 gate 的話裝了也不會生效，先講清楚（hook 仍會安裝）。
+mode_reminder
 
 mkdir -p "$HOOK_DIR"
 

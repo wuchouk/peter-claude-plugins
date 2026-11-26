@@ -6,13 +6,24 @@ description: >
   (1) 使用者輸入 /verify-tests；
   (2) pre-commit-guard hook 失敗訊息指出 tests marker 缺失/過期；
   (3) Claude 完成 code 改動準備 commit 前，主動跑一次確保測試覆蓋。
-  Do NOT trigger for: gate 已豁免的純文件 commit（staged 全是 docs、沒有 SKILL.md／commands／agents／hooks 這類指令檔）、純 config 改動且無 logic 影響。指令類 markdown 仍要 tests marker。
+  Do NOT trigger for: 沒開 gate 的 repo（`git config --local pre-commit-pipeline.mode` 沒設或是 off）、gate 已豁免的純文件 commit（staged 全是 docs、沒有 SKILL.md／commands／agents／hooks 這類指令檔）、只有資料檔與文件的 commit（csv／xlsx／docx 這類，gate 走輕量級只要 review）、純 config 改動且無 logic 影響。指令類 markdown 仍要 tests marker。
 allowed-tools: Bash, Read, Glob, Grep
 ---
 
 # verify-tests — 測試決策 skill
 
 職責：根據 staged diff 客觀判斷該跑哪些測試，把決策寫進 marker。**不自動跑測試**——只決策、寫 marker、詢問使用者要不要跑。
+
+## Step 0 — 這個 repo 有開 gate 嗎
+
+```bash
+git config --local --get pre-commit-pipeline.mode
+```
+
+印出 `full` 才往下做。
+沒有輸出或印出 `off` → 這個 repo 不受 commit gate 管：告訴使用者「這個 repo 沒有開 commit gate，不需要 tests marker」，結束。
+這時 Step 6 的 `pipeline-mark-done.sh` 不會寫任何東西，接著補 `decisions[]` 的那一步會因為讀不到檔而失敗。
+印出別的值 → 設定打錯了，commit 會被擋；把值回報給使用者，由使用者決定要改成 `full` 還是 `off`，不要自己改。
 
 ## Step 1 — 讀取 staged diff
 
