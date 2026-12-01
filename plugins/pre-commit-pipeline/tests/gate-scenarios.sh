@@ -529,11 +529,21 @@ echo "function BACKDOOR() {}" >> app.py     # 改了但沒 stage
 out=$(echo '{"tool_input":{"command":"git commit -am \"docs: tweak\""}}' \
   | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && rc=0 || rc=$?
 [ "$rc" != "0" ] && pass "T1 git commit -a 不吃豁免" || fail "T1 -a 讓未 stage 的程式碼免審"
-for form in 'git commit --amend' 'git commit -i docs/guide.md' 'git commit -- docs/guide.md'; do
+for form in 'git commit --amend' 'git commit -i docs/guide.md' 'git commit -- docs/guide.md' \
+            'git --no-pager commit -- docs/guide.md'; do
   out=$(echo "{\"tool_input\":{\"command\":\"$form\"}}" \
     | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && rc=0 || rc=$?
   [ "$rc" != "0" ] && pass "T1 $form 不吃豁免" || fail "T1 $form 讓 index 以外的內容免審"
 done
+#      同一條 -am，訊息超過 pipe buffer（64 KB）。pipefail 之下 `printf … | grep -q` 在 grep 提早
+#      命中時會被讀成沒命中（printf 吃 SIGPIPE，那個狀態蓋過 grep 的 0），-a 就偵測不到，
+#      帶著程式碼的 commit 又拿到豁免。小訊息測不出來，所以單獨一條。訊息要多行：-am 在第一行，
+#      grep 讀到第一行就命中離開，後面還有 80 KB 沒寫完；整條只有一行的話 grep 會把它讀完，重現不了。
+BIG=$(yes 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' | head -2000)
+out=$(jq -n --arg c "git commit -am \"docs: tweak\" -m \"$BIG\"" '{tool_input:{command:$c}}' \
+  | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1) && rc=0 || rc=$?
+[ "$rc" = "2" ] && pass "T1 git commit -am 帶 80 KB 多行訊息 → 一樣不吃豁免" || fail "T1 大訊息讓 -a 偵測失效而免審（rc=${rc}）"
+unset BIG
 
 # T2 — 舊版 git（不支援 :(exclude)/:(glob)）：所有 pathspec 都會被拒絕，而「沒有輸出」
 #      若被讀成「沒有非文件檔」，純程式碼的 commit 會被判定成純文件並整個放行。
@@ -1142,13 +1152,94 @@ done
 # 訊息提到一個不是 repo 的資料夾與一個不受管的 repo；跟著走的話兩種都會變成放行。
 from_gated() { ( cd "$GATED" && jq -n --arg c "$1" '{tool_input:{command:$c}}' | bash "$PLUGIN/hooks/pre-commit-guard.sh" 2>&1 ); }
 NOT_REPO="$WORK/not-a-repo"; mkdir -p "$NOT_REPO"
+TAB=$'\t'; NL=$'\n'
 #   第一、二句：字樣在訊息中間，不在指令位置 → 不算。第三句：訊息裡有分號，字樣落在「指令位置」，
 #   但那個資料夾不是 git repo → 不跟過去（跟過去會走到「不是 repo 就放行」）。
+#   第四、五句：字樣落在指令位置、路徑也真的是 repo，但 commit 後面接的是 ) 或 "，是文章不是指令。
+#   最後三句：訊息內文有一行以 cd 開頭（寫重現步驟很常見），內文在 commit 之後、或先寫進檔案
+#   （在 commit 之前）。cd 只認第一行與第一個 commit 所在的那一行，以前每一行都認，內文的 cd
+#   會把 hook 帶到別的資料夾然後放行。
 for c in "git commit -m \"feat: 說明 git -C $NOT_REPO commit 的行為\"" \
          "git commit -m \"feat: 說明 git -C $UNGATED commit 的行為\"" \
-         "git commit -m \"feat: 先整理; git -C $NOT_REPO commit 之後再說\""; do
+         "git commit -m \"feat: 先整理; git -C $NOT_REPO commit 之後再說\"" \
+         "git commit -m \"docs: 說明 (git -C $UNGATED commit)\"" \
+         "git commit -m \"x; git -C $UNGATED commit\"" \
+         "git commit -m \"feat: x${NL}${NL}cd $UNGATED && ./run.sh\"" \
+         "git commit -m \"feat: x${NL}${NL}cd $NOT_REPO && make test\"" \
+         "cat > msg.txt <<'EOF'${NL}feat: x${NL}${NL}cd $UNGATED && ./run.sh${NL}EOF${NL}git commit -F msg.txt"; do
   out=$(from_gated "$c") && rc=0 || rc=$?
-  [ "$rc" = "2" ] && pass "Y15 訊息裡提到 git -C ${c##*-C } → 不被帶走，照擋" || fail "Y15 被訊息文字帶去別的資料夾而放行（rc=${rc}）：$c"
+  [ "$rc" = "2" ] && pass "Y15 訊息文字 $(printf '%s' "${c#*-m }" | tr '\n' ' ') → 不被帶走，照擋" || fail "Y15 被訊息文字帶去別的資料夾而放行（rc=${rc}）：$c"
+done
+
+# Y16 — 「這條指令是不是 commit」PreToolUse 層只能從指令字串認。以前只認字面上的 git、一個空格、
+#       commit（外加 -C／-c），所以多一個空格、用反斜線換行、或前面多一個 git 全域選項就整條放行，
+#       連 gate 都沒進去。只有 PreToolUse 層的受管 repo 在這些寫法下等於沒有 gate。
+#       GATED 這時有 staged 的 app.py、零個章，認得出來就一定是擋（rc=2）。
+y16_label() { printf '%s' "${1%% -m *}" | tr '\t\n' '  '; }
+for c in "git  commit -m \"feat: x\"" \
+         "git${TAB}commit -m \"feat: x\"" \
+         "git \\${NL}  commit -m \"feat: x\"" \
+         "git --no-pager commit -m \"feat: x\"" \
+         "git -P commit -m \"feat: x\"" \
+         "git --git-dir=.git --work-tree=. commit -m \"feat: x\"" \
+         "git --git-dir .git --work-tree . commit -m \"feat: x\"" \
+         "git --no-pager -c commit.gpgsign=false --no-optional-locks commit -m \"feat: x\"" \
+         "git commit-graph write && git commit -m \"feat: x\"" \
+         "git add app.py;git commit" \
+         "git -c user.name=\"A B\" -c user.email=a@b.c commit -m \"feat: x\"" \
+         "git -c \"user.name=A B\" commit -m \"feat: x\"" \
+         "git -c 'user.name=A B' commit -m \"feat: x\"" \
+         "git -c user.name=\$'A B' commit -m \"feat: x\"" \
+         "git --git-dir=\".git\" --work-tree=\"\$PWD\" commit -m \"feat: x\"" \
+         "git -c core.pager=\"less | cat\" commit -m \"feat: x\"" \
+         "git -c user.name=\"A \\\"B\\\" C\" commit -m \"feat: x\"" \
+         "git -c a=\$(x \$(y z) w) commit -m \"feat: x\"" \
+         "git --no-pager -c user.name=\"A \\\"B\\\" C\" commit -m \"feat: x\"" \
+         "git --namespace= commit -m \"feat: x\"" \
+         "git comm\\${NL}it -m \"feat: x\""; do
+  out=$(from_gated "$c") && rc=0 || rc=$?
+  [ "$rc" = "2" ] && pass "Y16 $(y16_label "$c") → 認得是 commit，擋下" \
+    || fail "Y16 沒認出是 commit 而放行（rc=${rc}）：$(y16_label "$c")"
+done
+#   同一件事疊上 Y15：全域選項夾在 -C 前後、-C 兩側多了空格、路徑帶引號或空白、cd 後面接的
+#   不是 && 時，還要看對 repo。SPACED 是一條路徑裡有空白、指向受管 repo 的 symlink。
+SPACED="$WORK/sp ace"; ln -sfn "$GATED" "$SPACED"
+for c in "git --no-pager -C $GATED commit -m \"feat: x\"" \
+         "git --no-pager -c a=b -C $GATED --no-optional-locks commit -m \"feat: x\"" \
+         "git  -C  $GATED  commit -m \"feat: x\"" \
+         "git -C \"$GATED\" -c user.name=\"A B\" commit -m \"feat: x\"" \
+         "git --no-pager -C '$GATED' --no-optional-locks commit -m \"feat: x\"" \
+         "git -C \"$SPACED\" commit -m \"feat: x\"" \
+         "git -C ${SPACED/ /\\ } commit -m \"feat: x\"" \
+         "git -C $GATED -C . commit -m \"feat: x\"" \
+         "git -C $GATED${TAB}commit -m \"feat: x\"" \
+         "cd \"$GATED\" && git --no-pager commit -m \"feat: x\"" \
+         "cd $GATED${TAB}&& git commit -m \"feat: x\"" \
+         "cd $GATED${NL}git commit -m \"feat: x\"" \
+         "cd $GATED || exit 1; git commit -m \"feat: x\"" \
+         "pushd $GATED >/dev/null && git commit -m \"feat: x\"" \
+         "cd $GATED > /dev/null 2>&1 && git commit -m \"feat: x\"" \
+         "# 先說明${NL}cd $GATED && git commit -m \"feat: x\"" \
+         "set -e${NL}MSG=x${NL}cd $GATED && git commit -m \"feat: x\"" \
+         "git -C $GATED commit|cat" "git -C $GATED commit;"; do
+  out=$(from_ungated "$c") && rc=0 || rc=$?
+  [ "$rc" = "2" ] && pass "Y16 $(y16_label "${c//$GATED/<受管 repo>}") → 看對 repo，擋下" \
+    || fail "Y16 沒認出來或看錯 repo 而放行（rc=${rc}）：$c"
+done
+#   反方向：不是 commit 的指令不能被新的比對掃進來。受管 repo、零個章，掃進來就會被擋。
+#   -c 的值以 commit 開頭、選項後面接分號或管線，都不能讀成 commit 子命令。
+#   最後兩條：沒有反斜線的換行是指令結束，上一行結尾的 git 和下一行開頭的 commit 不相干。
+for c in "git commit-tree HEAD^{tree} -m x" "git commit-graph write" "git log --grep commit" \
+         "git --no-pager show commit" "git -C $GATED log --oneline -- commit" \
+         "git --no-pager stash push -m commit" \
+         "git -c commit.gpgsign=false log --oneline -1" \
+         "git -c commit.gpgsign=false rebase --continue" \
+         "git -C $GATED -c commit.gpgsign=false cherry-pick abc123" \
+         "git --version;echo commit done" "git --help|grep -i commit" \
+         "echo git${NL}commit=1" "git --version${NL}commit=1"; do
+  out=$(from_gated "$c") && rc=0 || rc=$?
+  [ "$rc" = "0" ] && pass "Y16 $(y16_label "${c/$GATED/<受管 repo>}") → 不是 commit，不管" \
+    || fail "Y16 把不是 commit 的指令擋下了（rc=${rc}）：$c"
 done
 
 echo ""
@@ -1260,6 +1351,8 @@ guard_run pretooluse "chore: x" "git commit --only app.py -m"
 full_gate 2 "$G_RC" "$G_OUT" "Z12 git commit --only <程式碼> → 不走輕量級"
 guard_run pretooluse "chore: x" "git add app.py && git commit -m"
 full_gate 2 "$G_RC" "$G_OUT" "Z12 git add <程式碼> && git commit → 不走輕量級"
+guard_run pretooluse "chore: x" "git --no-pager add app.py && git commit -m"
+full_gate 2 "$G_RC" "$G_OUT" "Z12 git --no-pager add <程式碼> && git commit → 不走輕量級"
 
 # Z13 — 把純文件免審關掉（docs_only.gates = []）是要文件走完整 gate。輕量級的允許集合含文件，
 #       但整個 commit 都是文件時不該由它接走：至少要有一個檔案真的是資料檔。

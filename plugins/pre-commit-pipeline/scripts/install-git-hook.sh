@@ -113,7 +113,7 @@ mode_reminder() {
     unreadable) echo "  mode 修好之前，這個 repo 的 commit 都會被擋。" >&2 ;;
     off)
       echo "install-git-hook: 提醒 —— 這個 repo 沒有開 commit gate（pre-commit-pipeline.mode 沒設或是 off），guard 會直接放行。"
-      echo "  要開始納管：git config --local pre-commit-pipeline.mode full" ;;
+      echo "  要不要管這個 repo 由使用者決定，agent 不要自己設。使用者要開時的指令：git config --local pre-commit-pipeline.mode full" ;;
   esac
 }
 

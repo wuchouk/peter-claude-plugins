@@ -41,7 +41,7 @@ pipeline_repo_mode || exit 1
 # further down ("Not in a git repo"), hence the repo-root test.
 if [ -n "$_PIPELINE_REPO_ROOT" ] && [ "$_PIPELINE_REPO_MODE" != "full" ]; then
   echo "pipeline-mark-done: 這個 repo 沒有開 commit gate（git config pre-commit-pipeline.mode 沒設或是 off），不需要蓋章，也沒有寫入任何東西。" >&2
-  echo "  要開：git config --local pre-commit-pipeline.mode full" >&2
+  echo "  要不要管這個 repo 由使用者決定，agent 不要自己設。使用者要開時的指令：git config --local pre-commit-pipeline.mode full" >&2
   exit 0
 fi
 

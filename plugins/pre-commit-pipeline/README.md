@@ -478,16 +478,48 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
    二進位檔，`git diff` 只印 `Binary files differ`，`review` 那一步實際上看不到內容。要收的話是加
    一份「命中就不降級」的目錄清單，那是政策決定，而且又是一份路徑清單（Roadmap B）。
 10. **另外 clone 的副本不繼承 mode**（worktree 會）。見「哪些 repo 受管」。
-11. **PreToolUse 層靠讀指令字串判斷兩件事，都有讀不到的寫法**（git-native 層都不受影響，所以
+11. **PreToolUse 層靠讀指令字串判斷三件事，都有讀不到的寫法**（git-native 層都不受影響，所以
     受影響的是只靠 PreToolUse 的受管 repo，也就是沒有 husky、也沒跑過 `install-git-hook.sh` 的）：
+    - *這條指令是不是 commit*：認得 `git`、零到多個全域選項、`commit` 這個形狀，中間隔幾個空格、
+      tab 或反斜線換行都算（`git  commit`、`git --no-pager commit`、`git -c k=v -C <路徑> commit`、
+      `git --git-dir <路徑> commit`）。選項的值可以帶引號、跳脫的空白、`$(…)`、`${…}`，而且可以
+      混在同一個字裡（`-c user.name="A B"`、`--git-dir=".git dir"`、`-C /a/my\ repo`）。
+      `commit-tree`、`commit-graph` 是別的子命令，不算；`-c commit.gpgsign=false` 的值不會被讀成
+      子命令；沒有反斜線的換行是指令結束，不算同一條。值裡面有跳脫的引號（`"A \"B\" C"`）或
+      巢狀的 `$(…)` 時字會斷錯，這時只要 `git` 後面緊接選項，而且同一行在 `commit` 之前出現過
+      引號、反斜線、`$` 或反引號，就照寬鬆讀法算 commit（保底，確保不比 2026-11 修正前鬆；代價是
+      `git -c core.pager="less -R" log --grep commit` 這種會被誤認）。
+      「參數另外寫成一個字」的全域選項要列在 hook 的清單裡才認得（以 hook 裡的 `_OPT_NOT_C` 為準；
+      寫這段時列的是 `-C`、`-c`、`--git-dir`、`--work-tree`、`--namespace`、`--super-prefix`、
+      `--config-env`、`--attr-source`）；
+      git 日後新增這種選項而清單沒跟上時，那個寫法會放行。`--選項=值` 是一個字，不用列。
+      認不出來的：git alias（`git ci`）、把 `git` 或 `commit` 這兩個字本身拆開、加引號或放進變數
+      （`"git" commit`、`g=git; $g commit`、用 `eval` 拼出來）、指令寫在腳本檔裡再執行、以及不經過
+      Bash 工具的 commit（其他能跑 shell 的 MCP 工具；`hooks.json` 的 matcher 只有 `Bash`）。
+      alias 以外，照一般習慣打指令不會碰到；有心繞過擋不住，跟第 8 點同一個結論，歸行為規則管。
+      反方向有一種誤認：單引號裡的反斜線換行不是續行，但 hook 照樣把它接起來，
+      `echo 'git \⏎commit'` 會被當成 commit。
     - *這條指令 commit 的是不是只有 index 裡的東西*：不帶 `--` 的尾隨路徑
       （`git commit -m x app.py`）認不出來。要分辨「路徑」和「某個旗標的參數」得真的解析指令，
-      猜錯會讓所有用 heredoc 寫訊息的 commit 失去豁免。
-    - *這條指令對哪個 repo commit*：認得開頭的 `cd`／`pushd`（含括號裡的）與 `git -C <路徑>`；
-      指令中段才出現的 `cd`、放在變數裡的路徑認不出來，會退回工具的 cwd。
-      反方向也防了兩層：commit 訊息的文字長得像 `git -C <路徑> commit` 時，只有落在指令位置
-      （字串開頭，或緊接 `;` `&` `|` `(`）而且那個路徑真的是 git repo 才會跟過去。剩下的縫是
-      訊息裡帶分號、後面又剛好寫了一個不受管 repo 的路徑。
+      猜錯會讓所有用 heredoc 寫訊息的 commit 失去豁免。git 接受的長選項縮寫（`--amen`、`--inc`、
+      `--onl`）與 `--pathspec-from-file=` 也認不出來；這幾種要刻意這樣寫才會出現。
+    - *這條指令對哪個 repo commit*：認得行首的 `cd`／`pushd`（含括號裡的；後面接 `&&`、`;`、
+      `||` 或換行，路徑後面帶重導向也行），但只看兩行：整條指令的第一行，和第一個 commit 所在的
+      那一行，兩行都有就依序套用。另外認得 `git -C <路徑>`（前後夾著其他全域選項也認得；路徑
+      可以整個包在引號裡或用反斜線跳脫空白）。認不出來、會退回工具 cwd 的：其他行或一行中段的
+      `cd`（例如 `set -e`、`cd <repo>`、`git commit` 各佔一行）、放在變數或 `$(…)` 裡的路徑、
+      引號只包住一部分的路徑（`~/"my repo"`）、`--git-dir`／`--work-tree` 指到別處。另外兩種只看一個目標：有兩個 `-C` 時只跟第一個
+      （git 是累加的，`-C <不受管> -C <受管的絕對路徑>` 實際 commit 到後者）；一條指令裡有
+      兩個 commit 時只判斷最後一個帶 `-C` 的。
+      反方向防了三層：commit 訊息的文字長得像 `git -C <路徑> commit` 時，要落在指令位置
+      （某一行開頭，或緊接 `;` `&` `|` `(`）、`commit` 後面接的是空白、`;` `&` `|` `<` `>` 或行尾
+      （文章裡通常接 `)`、`"`、句點）、而且那個路徑真的是 git repo，三個都成立才會跟過去。
+      訊息內文裡以 `cd` 開頭的行不會被跟：內文在 commit 之後，先寫進檔案的內文夾在第一行和
+      commit 那一行之間，兩種都不在會看的那兩行裡。例外是先寫進檔案的內文裡剛好有一行完整的
+      `cd <別處> && git commit …`：那一行會被當成「第一個 commit 所在的那一行」（cd 這條路不檢查
+      目的地是不是 repo，因為 `cd <新資料夾> && git init && … && git commit` 是正常流程）。
+      另外的縫是訊息內文某一行剛好是一條完整的
+      `git -C <不受管 repo> commit …`，或訊息裡帶分號、後面接這樣一條。
       不受管是預設之後，看錯 repo 的結果是放行。
 
 ## 測試
@@ -533,7 +565,7 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | S4 | 刪掉 `exclude_paths` 鍵 | 什麼都不排除（不得有硬編 fallback） |
 | S5 | 空的 staged diff | 不豁免 |
 | S6 | `evidence_gates` 型別壞掉 | 仍跑 evidence（fail-closed） |
-| T1 | 帶 `-a`／`--amend`／`-i`／尾隨 pathspec 的 commit 形式（index 之外的內容） | 都不吃豁免 |
+| T1 | 帶 `-a`／`--amend`／`-i`／尾隨 pathspec 的 commit 形式（index 之外的內容；含 `git --no-pager commit -- <路徑>`，以及 `-am` 帶 80 KB 多行訊息：超過 pipe buffer 時偵測不能失效） | 都不吃豁免 |
 | T2 | git 不支援 `:(exclude)`／`:(glob)` | 不豁免（fail-closed） |
 | T3 | `instruction_paths` 裡有非字串 | 不豁免（不採信半份清單） |
 | T4–T5 | `Claude.md` 大小寫變體／`.cursor/rules`、`prompts/`、`.github/instructions` | 都算指令類 |
@@ -574,6 +606,10 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | Y14 | 環境有舊式 `GIT_CONFIG`、repo 沒設 mode | 兩層都放行 |
 | Y15 | hook 在不受管的資料夾裡跑，指令是 `git -C <受管 repo> commit`（含前後夾著 `-c k=v`）／`(cd … && …)`／`pushd … && …` | 都擋（認得目標 repo） |
 | Y15 | hook 在受管的 repo 裡跑，commit 訊息的文字提到 `git -C <別的資料夾> commit`（訊息中間、或分號後面接一個不是 repo 的資料夾） | 不被帶走，照擋 |
+| Y15 | 同上，訊息文字是 `(git -C <不受管 repo> commit)`、`x; git -C <不受管 repo> commit`（`commit` 後面接 `)` 或 `"`），或訊息內文有一行以 `cd <別的資料夾> &&` 開頭（內文寫在 `-m` 裡，或先用 heredoc 寫進檔案再 `commit -F`） | 不被帶走，照擋 |
+| Y16 | 受管 repo、零個章，指令是 `git  commit`（兩個空格）／tab／反斜線換行（含斷在 `comm\` 中間）／`git --no-pager commit`／`git -P commit`／`git --git-dir … --work-tree … commit`／`git commit-graph write && git commit`／`git add app.py;git commit`／`-c user.name="A B"`、`-c "…"`、`-c '…'`、`-c user.name=$'A B'`、`--git-dir=".git"`、`-c core.pager="less \| cat"` 這些值帶引號的寫法／值裡有跳脫引號或巢狀 `$(…)`（走保底）／`--namespace=`（空值） | 都認得是 commit，擋下 |
+| Y16 | hook 在不受管的資料夾裡跑，`-C <受管 repo>` 前後夾著 `--no-pager` 這類全域選項、兩側多了空格或 tab、路徑包在引號裡、路徑含空白（引號或反斜線跳脫）、後面再接一個 `-C .`；或開頭是 `cd "<受管 repo>" &&`、`cd … ⏎`、`cd … \|\| exit 1;`、`pushd … >/dev/null &&`、`cd … > /dev/null 2>&1 &&`；或 `cd <受管 repo> && git commit` 前面先有一行註解或 `set -e`；或 `-C <受管 repo> commit` 後面緊接 `\|` 或 `;` | 看對 repo，擋下 |
+| Y16 | 受管 repo、零個章，指令是 `git commit-tree`／`git commit-graph write`／`git log --grep commit`／`git --no-pager show commit`／`git -C <repo> log -- commit`／`git --no-pager stash push -m commit`／`git -c commit.gpgsign=false log`（`rebase --continue`、`cherry-pick` 同）／`git --version;echo commit done`／`git --help\|grep -i commit`／沒有反斜線的換行（上一行結尾 `git`、下一行開頭 `commit=1`） | 不是 commit，不管 |
 | Z1 | 只有 csv、零個章；蓋了 review | 擋且只要求 review；兩層都放行並印說明 |
 | Z2／Z4 | csv 混 `.py`／csv 配 `SKILL.md` | 完整 gate |
 | Z3 | csv 配 `.md`，只有 review 章 | 放行 |
@@ -582,7 +618,7 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | Z7 | 分支上留著壞掉的 `.tests`，資料 commit 用 `fix:` 訊息 | 放行（輕量級不跑 evidence）；同一份壞證據在完整 gate 會擋 |
 | Z8–Z10 | `gates` 沒有 `commit_light`／沒有 `light` 鍵／`light.paths` 有非字串 | 都走完整 gate |
 | Z11 | 對沒有輕量版的 gate 名稱送資料 commit | 不降級，未知 gate 照擋並指名原本的名稱 |
-| Z12 | index 只有 csv，指令是 `git commit --only app.py`／`git add app.py && git commit` | 完整 gate |
+| Z12 | index 只有 csv，指令是 `git commit --only app.py`／`git add app.py && git commit`／`git --no-pager add app.py && git commit` | 完整 gate |
 | Z13 | `docs_only.gates = []`，staged 只有 `.md`，只蓋 review | 完整 gate（純文件不被輕量級接走） |
 | Z14 | `diff.ignoreSubmodules=all`，staged 是 gitlink 變動配一份 `.md` | 不算純文件，照擋 |
 | Z15 | `instruction_paths` 多一個含反斜線的樣式 | 不豁免，並說明是清單讀不懂 |
@@ -683,6 +719,16 @@ bash <這個外掛>/scripts/promote-plugin.sh
   順帶：正向同步（第 106 行）已排除 `.in_use`，但失敗時的還原（`restore_cache`，第 99 行）是用
   備份整份 `rsync --delete` 回寫，會把同步期間 Claude Code 新建或移除的 `.in_use` 標記換回備份時的狀態；
   還原時也該 `--exclude='.in_use'`。
+- **G — PreToolUse 只掛在 `Bash` 工具上**（2026-11-30 審查提出，待使用者決定）：其他能跑 shell 的工具
+  （終端機 MCP 的 `run_in_terminal`、Desktop Commander 的 `start_process`）參數欄位也叫 `command`，
+  把 `hooks.json` 的 matcher 改成 `Bash|mcp__terminal__run_in_terminal|mcp__.*__start_process` 就能讓同一支
+  hook 擋到它們。沒做的原因：matcher 要重開 session 才生效，當時驗證不了 hook 對這些工具是否真的會觸發；
+  另外沿用舊分頁的終端機，hook 拿不到它實際的 cwd。跟「刻意接受的缺口」第 11 點其他項不同，這一種不需要
+  刻意換寫法，Bash 被擋後改用別的工具就會碰到。
+- **H — 語系不是 C／UTF-8 時 hook 會以 rc=1 結束**（2026-11-30 審查實測）：`LANG=zh_TW.Big5` 配上 UTF-8 的
+  中文訊息，sed／grep 回報 illegal byte sequence，hook 以 1 結束，Claude Code 把非 0 非 2 當成放行。
+  2026-11-30 之前的版本就是這樣。目前使用的機器是 C 語系，碰不到；要收的話是在 hook 開頭固定語系，
+  但 lib 裡處理路徑的部分要一起驗。
 - ~~**F — PreToolUse 解析 `cd ~/<repo> && …` 時不展開 `~`**~~ —— **2026-09-30 完成**，與下一個同源問題一起修：
   - 開頭是 `~` 或 `~/` 的 `cd` 路徑會先換成 `$HOME`。
   - hook 以 payload 的 `cwd`（Bash 工具實際所在的目錄）為基準，不再用 hook 行程自己的 cwd。
