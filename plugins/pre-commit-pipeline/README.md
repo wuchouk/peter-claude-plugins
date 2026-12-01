@@ -86,8 +86,8 @@ git config --local --unset pre-commit-pipeline.mode # 回到沒設
 
 | binding | 意思 | 誰是這種 |
 |---------|------|---------|
-| `content`（預設，沒列到的一律是這種） | 章的 `staged_hash` 必須**等於**目前 staged hash | review、security、tests |
-| `round` | 上面那條成立就算數；否則只要是**同一輪**做的、**後面**有綁內容的步驟替最終內容背書、且它沒看過的變動量在上限內，也算數 | simplify |
+| `content`（預設，沒列到的一律是這種） | 章的 `staged_hash` 必須**等於**目前 staged hash | security、tests |
+| `round` | 上面那條成立就算數；否則只要是**同一輪**做的、**後面**有綁內容的步驟替最終內容背書、且它沒看過的變動量在上限內，也算數 | simplify、review（2026-11-30 起） |
 
 ### 為什麼需要 round
 
@@ -98,9 +98,35 @@ git config --local --unset pre-commit-pipeline.mode # 回到沒設
 虛設），或為了過關重跑一次沒有實質意義的步驟。2026-09-20 的 platform PR #1190 就是這樣被擋下、
 最後靠繞過才 commit 進去的。
 
-`round` 解開的就是這個結。核心觀察是：**真正看過最終內容的是排在後面的步驟**。review 排在
-simplify 後面、而且它的章對得上最終 hash，就代表最終內容至少被 review 看過；唯一沒人保證的是
-「review 之後那段修正本身有沒有被 simplify 過」，而變動量上限負責把這件事的範圍框住。
+`round` 解開的就是這個結。核心觀察是：**真正看過最終內容的是排在後面的步驟**。排在後面、綁
+`content` 的步驟必須對得上最終 hash 閘門才會放行，所以最終內容至少被它看過；唯一沒人保證的是
+「前面步驟蓋章之後加的那幾行，過不過得了前面那個步驟」，而變動量上限負責把這件事的範圍框住。
+
+這裡的「背書」只保證最終內容有人看過，不保證是同一種檢查：security 與 tests 不看程式碼品質，
+也不做 code review。
+
+### review 也是 round（2026-11-30）
+
+同一個結在 review 身上重演過一次：security 或 tests 階段修了幾行，review 的章就過期，重跑的
+review 是多輪、每輪全量重審，又會再報出新的東西來修。platform 每個 session 的收尾時間中位數因此
+從 5 到 17 分變成 31 分。現在 review 之後的小修由排在後面的 security 與 tests 背書，只要重跑這
+兩步；新增行數超過同一組 `round_drift` 上限才要求重跑 review。
+
+代價要講清楚：review 蓋章之後最多可以再加 40 到 200 行它沒看過的內容（依 staged diff 大小），
+而且不能超過它看過而且還在的行數。這些行仍會被 security、tests 與 CI 看到，但不會被 code review
+看到。security 刻意維持 `content`，沒有數據支持放寬它（情境 B5 守這一點）。
+
+simplify 的背書人也跟著變成 security 與 tests，因為 review 自己是 `round`，不能替別人背書。
+
+四個章都蓋好之後又改了幾行，閘門會把 security 與 tests 列為要重跑，並另外列出「不用重跑」的
+simplify 與 review（情境 B3）。靠 `round` 放行時 stderr 會印一行 NOTE，寫明哪個步驟的章之後
+新增了幾行沒重跑，這是 commit 之後唯一查得到的痕跡。
+
+輕量級 gate（`commit_light`）只有 review 一步，它後面沒有別的步驟，所以在那裡 review 仍照
+`content` 比對：章蓋好之後資料再變就要重蓋（情境 Z1）。
+
+`risk_tiers.high` 的路徑在閘門這一層沒有例外，閘門不讀 `risk_tiers`。high 的 PR 在 review 之後
+又改了程式要不要重跑 review，由 `shipit` 的流程規定，不是由閘門擋。
 
 ### round 要同時滿足的五個條件
 
@@ -108,20 +134,27 @@ simplify 後面、而且它的章對得上最終 hash，就代表最終內容至
    merge main 都算），上一輪的章不能替這一輪背書。不用 merge-base／ancestor 判定，那會讓前一個
    commit 的章替下一個 commit 掛保證。
 2. 章在 24 小時內，且時間戳解析得出來。
-3. 同一個 gate 裡，它**後面**有綁 `content` 的步驟，且那個步驟對得上目前 hash。
+3. 同一個 gate 裡，它**後面**有綁 `content` 的步驟。那個步驟對不對得上目前 hash 由它自己的
+   `content` 規則負責：對不上時被擋下、被要求重跑的是它，不是前面的 `round` 步驟。
    排在 gate 最後的步驟後面沒有人，就算設成 `round` 也會退回 `content`——尾端步驟沒有下游
    能替它背書（情境 H）。
 4. 章裡有 `staged_tree`（見下方 Marker 檔）。沒有就沒辦法算變動量。
-5. 變動量在上限內。
+5. 變動量在上限內，而且不超過這個步驟「看過而且還在」的行數：它蓋章時那份 diff 的大小（HEAD 到
+   它的 `staged_tree` 之間新增加刪除的行數），減掉蓋章之後被刪掉的行數。先跑 `/review` 才
+   `git add`，章蓋在空的內容上，看過 0 行（情境 B6）；同一個 HEAD 上換做另一件事，章看過的內容
+   後來整份拿掉，還在的是 0 行（情境 B8）。兩種都不能替新內容背書。
 
-**任何一條不成立都退回嚴格的 hash 比對**，也就是改動前的行為。換句話說，新規則只會比舊規則
-**寬**，不存在「以前過得了、現在過不了」的情況。
+**任何一條不成立都退回嚴格的 hash 比對**，也就是只有 `content` 那個年代的行為。換句話說，`round`
+只會比純 `content` **寬**。條件 5 的後半是 2026-11-30 加的，它比之前的 `round` 嚴：之前 simplify
+的章蓋在很小的 diff 上、之後加了比它看過的還多但在 40 行內的內容，或是把它看過的內容改寫掉
+大半，現在會被要求重跑。
 
 ### 變動量怎麼算
 
-> 「simplify 沒看過多少內容」＝ 從它的 `staged_tree` 到目前 staged 內容之間的**新增側行數**。
+> 「這個 round 步驟沒看過多少內容」＝ 從它的 `staged_tree` 到目前 staged 內容之間的**新增側行數**。
 
-- 只算新增側：被刪掉的行是 simplify **看過**、而且現在已經不存在的內容，不需要再看一次。
+- 只算新增側：被刪掉的行是這個步驟**看過**、而且現在已經不存在的內容，不需要再看一次。
+  （蓋章之後才刪掉 HEAD 原有的行，那些行它沒看過，一樣不計；見「刻意接受的缺口」第 12 點。）
 - `round_drift.exclude_paths` 裡的路徑**不計入**（預設 `docs/*.md`、`TODOS.md`、`tasks/todo.md`、
   `CHANGELOG.md`；`docs/*.md` 已經涵蓋巢狀，因為非 glob 的 pathspec 裡 `*` 會跨 `/`）。TODO 帳本與驗證文件依全域規則本來就要跟程式碼同一個 commit 更新，計進去
   等於讓帳本自己觸發重跑。**清單要窄**：第一版寫的是整批 `*.md`，結果讓閘門對「產品本身就是
@@ -130,21 +163,24 @@ simplify 後面、而且它的章對得上最終 hash，就代表最終內容至
 - 上限 `= min( max(floor_lines, ratio_percent% × staged diff 總行數), max_lines )`（總行數同樣不含
   排除路徑），
   三個值都在 `pipeline-steps.json` 的 `round_drift`，現值 40 行 / 30% / 200 行。
-- 超過上限會擋下，並印出實際行數與上限，此時重跑 `/simplify` 是有意義的——它確實有一大塊沒看過。
+- 實際套用的上限是上面那個數字與「這個步驟看過而且還在的行數」取小者（條件 5）。
+- 超過上限會擋下，並印出實際行數與上限，此時重跑被點名的那一步是有意義的——它確實有一大塊沒看過。
 
 **校準依據（2026-09-20，用當天與近兩週的真實 session 紀錄）**：simplify 蓋章後到 review 蓋章前
 的實際變動，中位數約 29 行、p90 約 136 行，觸發這次修正的 PR #1190 本身只有約 8–25 行（程式碼
 部分）。唯一的大案例是 390 行，那是「simplify 之後又寫了一大段新功能」，本來就該重跑。所以 200
 行的絕對上限能容納觀察到的所有正常 review 修正，又擋得住 390 那種。要調整就改 `round_drift`。
 
+這組數字是替 simplify 量的。2026-11-30 起 review 也用同一組，沒有另外量過「review 蓋章之後的
+變動」；要讓 review 的上限比 simplify 緊，目前的設定檔表達不了，得改程式。
+
 ### pre-commit formatter（lint-staged／prettier）
 
-commit 當下 formatter 改寫 staged 檔案 → hash 變 → **review、security 與 tests 的章過期並擋下**，和改動前
-一樣，緩解方式仍是 `pipeline-mark-done.sh` 蓋章前先跑一次同一個 formatter。
+commit 當下 formatter 改寫 staged 檔案 → hash 變 → **security 與 tests 的章過期並擋下**，緩解方式仍是
+`pipeline-mark-done.sh` 蓋章前先跑一次同一個 formatter。
 
-注意 simplify 在這個情境下**也會被擋**，而且不是因為它自己過期：它的背書人（review）同時失效，
-round 的條件 3 不成立，於是退回嚴格比對。round 幫得上的是「review 之後**刻意**改了東西」，不是
-「所有人同時被 formatter 掃到」。
+simplify 與 review 的章在這個情境下仍然有效（formatter 的改寫通常在變動量上限內），訊息會把它們
+列在「不用重跑」那一段；擋下 commit 的是 security 與 tests，重蓋這兩個就通過。
 
 ## 純文件免審（`docs_only`）
 
@@ -203,7 +239,7 @@ commit 成功」突然變紅。情境 Q15 現在守著這條。
 | | 問的問題 | 例子 |
 |---|---|---|
 | `docs_only.paths` | 這個 commit 整體需不需要被審？ | 只改 `TODOS.md` → 免審 |
-| `round_drift.exclude_paths` | 算「simplify 沒看過多少」時，這些行算不算？ | 程式碼 commit 附帶的 `TODOS.md` → 不計入 |
+| `round_drift.exclude_paths` | 算「round 步驟沒看過多少」時，這些行算不算？ | 程式碼 commit 附帶的 `TODOS.md` → 不計入 |
 
 所以 `*.md` 在前者是文件、在後者**絕不能**整批排除（那正是 2026-09-20 修掉的 `SKILL.md` 盲點）。
 反過來，`exclude_paths` 原本的 `docs/**` 也有同一個洞的小型版——simplify 蓋章後改 300 行
@@ -445,7 +481,7 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
 6. git commit          → pre-commit-guard 放行 ✓
 ```
 
-第 3 步的 review 如果改了東西（正常情況），**不需要回頭重跑 simplify**：review、security 與 tests 的章對得上最終內容，simplify 走 `round` 判定即可。第 4 步的 security 若改了東西，review 的 content 章會過期，要依序重蓋 review → security → tests。只有在 simplify 之後的新增超過 `round_drift` 的上限時才會要求重跑，訊息會印出實際數字與上限。
+第 3 步的 review 如果改了東西（正常情況），**不需要回頭重跑 simplify**：security 與 tests 的章對得上最終內容，simplify 走 `round` 判定即可。第 4 步的 security 若改了東西，review 同樣走 `round` 判定，不用重跑，只要重蓋 security → tests。只有在 simplify 或 review 蓋章之後的新增超過上限時才會要求重跑那一步，訊息會印出實際數字與上限。
 
 中間存檔：git 層用 `PIPELINE_SKIP=1 git commit -m "..."` 跳過（husky repo 的 `pre-commit` 階段讀不到訊息，故不能再靠 `WIP:` 前綴）；Claude 內建 PreToolUse hook 仍認 `WIP:`/`backup:` 前綴與 `PIPELINE_SKIP=1`。
 
@@ -453,8 +489,8 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
 
 這幾件事是想過之後決定不處理的，不是漏掉：
 
-1. **變動量上限之內的內容，simplify 沒看過**（review 看過）。這是 `round` 的定義本身，不是 bug。
-   上限就是在框這個缺口的大小。
+1. **變動量上限之內的內容，simplify 與 review 都可能沒看過**（security 與 tests 看過）。這是
+   `round` 的定義本身，不是 bug。上限就是在框這個缺口的大小。
 2. **沒跑步驟就蓋章，完全擋不住**（詳見「為什麼拿掉 5 秒批次規則」與 Roadmap 方案 A）。
 3. **二進位檔的變動不計入變動量**（numstat 對二進位檔回報 `-`）。實務上 staged 二進位檔多半是
    截圖／測試素材，不是 simplify 要看的東西。
@@ -521,6 +557,25 @@ JSON 壞掉的檔案不算過期，照舊讓寫入失敗、保留原檔。
       另外的縫是訊息內文某一行剛好是一條完整的
       `git -C <不受管 repo> commit …`，或訊息裡帶分號、後面接這樣一條。
       不受管是預設之後，看錯 repo 的結果是放行。
+12. **review 改成 `round` 之後，`round` 原有的幾個量不到的地方也適用於 code review**（2026-11-30
+    的 adversarial review 逐條實測過，這次沒有處理；security 與 tests 仍會看到這些 diff）：
+    - *蓋章之後只刪不加，不計*：review 之後刪掉 HEAD 原有的 900 行、一行都沒加，變動量是 0。
+      拿掉驗證或權限檢查本來是 review 要看的變更。只要同時有新增，條件 5 就會把被刪的行數從
+      上限扣掉；純刪除要收的話是只對 review 計刪除側，目前的設定檔表達不了每個步驟各自的算法。
+    - *上限的分母是最終 staged diff*：review 之後刪一個 700 行的舊檔，30% 那一項就被推到 200 行的
+      絕對上限。條件 5 會因為那 700 行把實際上限扣到很低，分母本身沒有改。
+    - *git 屬性可以讓檔案不計*：`.gitattributes` 把 lock 檔、snapshot、產生檔標成 `-diff` 或
+      `binary` 時，numstat 回報 `-`，這些檔案之後怎麼變都不計。加 `--text` 可以收，但第 3 點的
+      截圖類素材會跟著被當成文字算行數。
+    - *`docs/*.md` 的排除蓋到 docs 底下的指令類 markdown*：`docs/prompts/agent.md` 在
+      `instruction_paths` 是程式碼，在 `round_drift.exclude_paths` 卻整批不計。這是 Roadmap B
+      「三套路徑分類」的同一個問題。
+    - *只看行數*（第 7 點的延伸）：一行 40 KB 的 bundle 算 1 行；把檔案 `git mv` 到會被框架當成
+      路由的位置算 0 行。
+    - *Linux 上 `round` 永遠不成立*（靜態推論，沒有在 Linux 實測）：`_pipeline_iso_to_epoch` 只有
+      BSD `date -j` 的寫法，GNU date 會失敗回 0，章一律被當成超過 24 小時。方向是偏嚴，不會漏放，
+      但雲端 session 拿不到 `round` 省下的時間。要收的話是加 `date -u -d` 的 fallback，而且只能在
+      確認是 GNU date 時走，否則 BSD date 上壞掉的時間戳可能被讀成現在。
 
 ## 測試
 
@@ -538,7 +593,14 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | | 情境 | 期望 |
 |---|------|------|
 | A | simplify@舊內容、review+tests@目前內容（2026-09-20 的死結） | 放行，且真實 commit 通過 |
-| B | review 仍停在舊 hash | 擋下，且真實 commit 被擋 |
+| B | review 之後新增超過上限（400 行） | 擋下並要求重跑 review，且真實 commit 被擋 |
+| B2 | review 之後小修 8 行，security+tests@目前內容 | 放行 |
+| B3 | 四個章蓋好後又改 10 行 | 擋下；只要求重跑 security 與 tests，simplify 與 review 列為不用重跑 |
+| B4 | 接 B3，只重蓋 security 與 tests | 放行 |
+| B5 | security@舊內容，之後小修 8 行 | 擋下並要求重跑 security（security 沒有放寬） |
+| B6 | simplify 與 review 蓋在空的 staged 內容上，之後才 stage 30 行 | 擋下並要求重跑 review（看過 0 行不能背書） |
+| B7 | state 檔的 `staged_tree` 被改成 `--output=<檔名>` | 擋下，而且沒有檔案被寫出來 |
+| B8 | 章蓋在 100 行的 `other.py` 上，之後整份拿掉、換成 30 行的 `feature.py` | 擋下並要求重跑 review（看過的行不在最終內容裡） |
 | C | 完全沒蓋 simplify | 擋下 |
 | D | HEAD 已換（上一輪的章） | 擋下 |
 | E | 舊格式 state（無 `staged_tree`／`first_marked_head`） | 不報錯；hash 相符放行、過期擋下 |
@@ -610,7 +672,7 @@ bash <這個外掛>/test-post-restart.sh          # hook 端點 + mark-done 寫�
 | Y16 | 受管 repo、零個章，指令是 `git  commit`（兩個空格）／tab／反斜線換行（含斷在 `comm\` 中間）／`git --no-pager commit`／`git -P commit`／`git --git-dir … --work-tree … commit`／`git commit-graph write && git commit`／`git add app.py;git commit`／`-c user.name="A B"`、`-c "…"`、`-c '…'`、`-c user.name=$'A B'`、`--git-dir=".git"`、`-c core.pager="less \| cat"` 這些值帶引號的寫法／值裡有跳脫引號或巢狀 `$(…)`（走保底）／`--namespace=`（空值） | 都認得是 commit，擋下 |
 | Y16 | hook 在不受管的資料夾裡跑，`-C <受管 repo>` 前後夾著 `--no-pager` 這類全域選項、兩側多了空格或 tab、路徑包在引號裡、路徑含空白（引號或反斜線跳脫）、後面再接一個 `-C .`；或開頭是 `cd "<受管 repo>" &&`、`cd … ⏎`、`cd … \|\| exit 1;`、`pushd … >/dev/null &&`、`cd … > /dev/null 2>&1 &&`；或 `cd <受管 repo> && git commit` 前面先有一行註解或 `set -e`；或 `-C <受管 repo> commit` 後面緊接 `\|` 或 `;` | 看對 repo，擋下 |
 | Y16 | 受管 repo、零個章，指令是 `git commit-tree`／`git commit-graph write`／`git log --grep commit`／`git --no-pager show commit`／`git -C <repo> log -- commit`／`git --no-pager stash push -m commit`／`git -c commit.gpgsign=false log`（`rebase --continue`、`cherry-pick` 同）／`git --version;echo commit done`／`git --help\|grep -i commit`／沒有反斜線的換行（上一行結尾 `git`、下一行開頭 `commit=1`） | 不是 commit，不管 |
-| Z1 | 只有 csv、零個章；蓋了 review | 擋且只要求 review；兩層都放行並印說明 |
+| Z1 | 只有 csv、零個章；蓋了 review；之後 csv 再變 | 擋且只要求 review；兩層都放行並印說明；章過期照擋 |
 | Z2／Z4 | csv 混 `.py`／csv 配 `SKILL.md` | 完整 gate |
 | Z3 | csv 配 `.md`，只有 review 章 | 放行 |
 | Z5 | index 只有 csv，指令是 `git commit -am` | 完整 gate（同 T1） |
@@ -679,9 +741,11 @@ bash <這個外掛>/scripts/promote-plugin.sh
 - **B — round 綁定的四個已知弱點**（2026-09-20 的 review 提出，當次評估後延後，理由寫在這裡以免下次重新想一遍）：
   - **背書關係是隱含的**：「後面有 content 步驟」靠 `gates` 陣列位置推導；日後往
     `gates.commit` 尾端加一個 `lint`，`lint` 就自動變成 simplify 的背書人，即使它根本不看程式碼品質。更深的做法是把關係寫成資料
-    （`"simplify": {"binding":"round","vouched_by":["review"]}`），或抽一份 canonical 的有序
-    `steps` 清單、各 gate 只列子集。沒做的理由：目前只有一個 round 步驟、一個背書人，先讓規則
-    落地收集實際誤判再改結構。
+    （`"simplify": {"binding":"round","vouched_by":["security","tests"]}`），或抽一份 canonical 的有序
+    `steps` 清單、各 gate 只列子集。當初沒做的理由是只有一個 round 步驟、一個背書人。
+    2026-11-30 起這個前提不成立：simplify 與 review 都是 round，背書人是 security 與 tests，
+    兩者都不看程式碼品質。目前的處理是把「背書」的語意明講成「最終內容有綁 content 的步驟
+    看過」（見「為什麼需要 round」）；往 `gates.commit` 加步驟時仍要自己確認它改了誰的背書關係。
   - **同一個 lib 裡現在有三套路徑分類**：`round_drift.exclude_paths`（算不算 drift）、
     `docs_only`（要不要審）、以及 `pipeline_check_evidence()` 讀專案 `docs/verification/config.yaml`
     的 `layers.*.paths`（要不要證據）。三套問的是不同政策問題，但分類本身應該只有一份：
@@ -700,7 +764,7 @@ bash <這個外掛>/scripts/promote-plugin.sh
     內容雜湊，可比較也可 diff，理論上能取代 `staged_hash` 並讓 `compute-staged-hash.sh` 整支
     消失。沒做的理由：那會改變 marker 格式，而這次的硬性限制是對進行中 session 的舊 state
     雙向相容。要做的話得單獨一輪、配合 cache 同步。
-  - **「每個步驟各自負責哪些檔案」缺一等公民**：drift 的排除清單與「文件變動讓 review／tests
+  - **「每個步驟各自負責哪些檔案」缺一等公民**：drift 的排除清單與「文件變動讓 security／tests
     的章過期」是同一個缺概念的兩面。做出 per-step scope 可以一次關掉兩者，但
     **它不會取代 round**——review 之後的修正本身就是程式碼，死結還在。
 - **C — 兩支測試腳本的共用樣板**（`mkrepo`／`pass`／`fail`／`gate_run` 各寫兩份）可以抽成

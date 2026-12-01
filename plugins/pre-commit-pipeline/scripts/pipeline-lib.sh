@@ -428,7 +428,7 @@ _pipeline_iso_to_epoch() {
   date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$1" +%s 2>/dev/null || echo 0
 }
 
-# Paths left out of both drift numbers, as git pathspecs. Defined in
+# Paths left out of every drift number, as git pathspecs. Defined in
 # pipeline-steps.json so the knob lives with every other gate knob — the first
 # version hardcoded `*.md` here, which blinded the gate to any repo whose
 # product IS markdown (this one: SKILL.md, the plugin READMEs).
@@ -443,23 +443,26 @@ _pipeline_drift_excludes() {
 }
 
 # Sum of numstat columns over the staged diff, excluding the paths above.
-#   <repo> <cols: "1" for added only, "1 2" for added+removed> [base tree]
+#   <repo> <cols: "1" for added only, "1 2" for added+removed> [base tree] [to tree]
 # With a base tree it answers "how much content appeared since that tree";
-# without one, "how big is the staged diff". Echoes "" when git fails (a base
+# without one, "how big is the staged diff"; with both trees, "how big was the
+# diff between them" (nothing staged is read). Echoes "" when git fails (a
 # tree that no longer exists), which the caller reads as "cannot vouch".
+# Callers pass object ids only: both trees land on a git command line.
 _pipeline_numstat_sum() {
-  local repo="$1" cols="$2" base="${3:-}" out
+  local repo="$1" cols="$2" base="${3:-}" to="${4:-}" out
   local -a excludes=()
   while IFS= read -r p; do [ -n "$p" ] && excludes+=("$p"); done < <(_pipeline_drift_excludes)
   # ${arr[@]+"${arr[@]}"} — /bin/bash here is 3.2, where expanding an EMPTY
   # array under `set -u` is an unbound-variable error, and every guard runs with
   # `set -euo pipefail`. An empty exclude_paths (the most natural way to say
   # "count everything") would otherwise crash the gate mid-evaluation.
-  if [ -n "$base" ]; then
-    out=$(cd "$repo" && git diff --cached --numstat "$base" -- . ${excludes[@]+"${excludes[@]}"} 2>/dev/null) || return 0
-  else
-    out=$(cd "$repo" && git diff --cached --numstat -- . ${excludes[@]+"${excludes[@]}"} 2>/dev/null) || return 0
-  fi
+  # One command for all three shapes, so the numbers that get compared with each
+  # other cannot drift apart when a diff option changes.
+  local -a range=(--cached)
+  [ -n "$base" ] && range+=("$base")
+  [ -n "$to" ] && range=("$base" "$to")
+  out=$(cd "$repo" && git diff --numstat "${range[@]}" -- . ${excludes[@]+"${excludes[@]}"} 2>/dev/null) || return 0
   printf '%s\n' "$out" | awk -v cols="$cols" '
     { n = split(cols, c, " "); for (i = 1; i <= n; i++) if ($c[i] ~ /^[0-9]+$/) s += $c[i] }
     END { print s + 0 }'
@@ -484,11 +487,13 @@ _pipeline_numstat_sum() {
 #
 #   round — the same content match, OR: written in this round (first_marked_head
 #     is the current HEAD, marker under 24h), with a LATER content-bound step in
-#     the same gate matching the current hash, and with the content that step
-#     never saw under the round_drift limit. The later step is what makes this
-#     safe: review sits after simplify and did look at the final diff, so the
-#     only thing unvouched-for is "was the post-review fix itself simplified",
-#     and the drift cap bounds how much that can be.
+#     the same gate, and with the content this step never saw under the
+#     round_drift limit and no more than the lines it looked at that are still
+#     there. The later step is what makes this safe: it is held to
+#     the content rule, so the gate only passes once something has looked at the
+#     final diff. What stays unvouched-for is whether the lines added after this
+#     step would have passed THIS step, and the drift cap bounds how many those
+#     can be.
 #
 #   <label> is the prefix shown in messages, e.g. "pre-commit-pipeline".
 pipeline_eval_gate() {
@@ -506,7 +511,7 @@ pipeline_eval_gate() {
     echo "[$label] BLOCKED — cannot read gate steps from $PIPELINE_STEPS_JSON (see the jq error above)." >&2
     return 1
   fi
-  local -a required missing stale_hash stale_time drift_over round_expired
+  local -a required missing stale_hash stale_time drift_over round_expired round_kept
   required=()
   while IFS= read -r s; do [ -n "$s" ] && required+=("$s"); done <<< "$steps_out"
   # ${#required[@]} itself is safe under `set -u` on bash 3.2.
@@ -562,7 +567,16 @@ pipeline_eval_gate() {
   done
 
   # Pass 2 — judge each step.
-  local n=${#k_name[@]} i j age added total="" limit floor ratio cap later_ok
+  local n=${#k_name[@]} i age added total="" limit floor ratio cap seen gone kept step_limit head_tree
+  # A round step with no content-bound step after it has nobody downstream to
+  # look at the final content, so it is content-bound like any other step
+  # (commit_light: review is its only step). Walks back from the end and stops
+  # at the first content step: demoting only the very last one would leave
+  # [round, round] with the first vouched for by the second.
+  for ((i = n - 1; i >= 0; i--)); do
+    [ "${k_bind[$i]}" = "round" ] || break
+    k_bind[$i]="content"
+  done
   for ((i = 0; i < n; i++)); do
     if [ "${k_state[$i]}" = "missing" ]; then missing+=("${k_name[$i]}"); continue; fi
     age=$((now_epoch - ${k_epoch[$i]}))
@@ -579,7 +593,10 @@ pipeline_eval_gate() {
     fi
     if [ "${k_bind[$i]}" != "round" ]; then stale_hash+=("${k_name[$i]}"); continue; fi
 
-    # Round-bound and the content moved on. Every condition below must hold, and
+    # Round-bound, with a content-bound step somewhere after it, and the content
+    # moved on. Whether that later step matches the final content is its own
+    # rule to enforce: when it does not, it is in `missing` or `stale_hash` and
+    # the gate blocks there. Every condition below must hold, and
     # each failure falls back to the strict hash rule (never looser than before).
     # The reason is carried into its own bucket: the "stale hash" advice (re-run
     # it, the formatter probably rewrote your files) is wrong for all of these.
@@ -597,12 +614,12 @@ pipeline_eval_gate() {
       round_expired+=("${k_name[$i]}|這個章沒有 staged_tree，算不出它之後改了多少（舊版 marker）")
       continue
     fi
-    later_ok=0
-    for ((j = i + 1; j < n; j++)); do
-      if [ "${k_bind[$j]}" != "round" ] && [ "${k_hash[$j]}" = "$staged_hash" ]; then later_ok=1; break; fi
-    done
-    if [ "$later_ok" -eq 0 ]; then
-      round_expired+=("${k_name[$i]}|它後面沒有對得上最終內容的步驟可以背書")
+    # staged_tree goes straight onto a git command line. A value that is not an
+    # object id (a hand-edited state file) would be read as an option there:
+    # `--output=<file>` makes git write that file and print nothing, so the
+    # drift came out as 0.
+    if ! [[ "${k_tree[$i]}" =~ ^[0-9a-f]{40,64}$ ]]; then
+      round_expired+=("${k_name[$i]}|staged_tree 不是 git 物件 id（state 檔被改過？）")
       continue
     fi
     added=$(_pipeline_numstat_sum "$repo_root" "1" "${k_tree[$i]}")
@@ -625,15 +642,46 @@ pipeline_eval_gate() {
       limit=$((total * ratio / 100))
       [ "$limit" -lt "$floor" ] && limit=$floor
       [ "$limit" -gt "$cap" ] && limit=$cap
+      # What "HEAD" means for the next diff. An unborn branch has no HEAD; the
+      # empty tree stands in, so everything staged then counts as seen.
+      head_tree="$cur_head"
+      [ "$head_tree" = "no-head" ] && head_tree=$(cd "$repo_root" && git hash-object -t tree /dev/null)
     fi
-    if [ "$added" -gt "$limit" ]; then
-      drift_over+=("${k_name[$i]}|$added|$limit")
+    # A step cannot vouch for more new lines than the lines it looked at that
+    # are still there. `seen` is the size of the diff it was ticked on (HEAD is
+    # the same one: condition 1), `gone` the lines removed since. Without this
+    # a marker ticked on an empty staged diff (the review ran before `git add`)
+    # or on work that was later swapped out under the same HEAD covered up to
+    # floor_lines of content that nothing but security and tests ever saw.
+    # A number git cannot compute counts as 0 seen, the strict side.
+    seen=$(_pipeline_numstat_sum "$repo_root" "1 2" "$head_tree" "${k_tree[$i]}")
+    gone=$(_pipeline_numstat_sum "$repo_root" "2" "${k_tree[$i]}")
+    kept=$(( ${seen:-0} - ${gone:-0} ))
+    step_limit=$limit
+    [ "$kept" -lt "$step_limit" ] && step_limit=$kept
+    [ "$step_limit" -lt 0 ] && step_limit=0
+    if [ "$added" -gt "$step_limit" ]; then
+      drift_over+=("${k_name[$i]}|$added|$step_limit")
+    else
+      # Satisfied by the round rule. Never a reason to block; listed in the
+      # BLOCKED report so nobody re-runs it along with the steps that are stale.
+      round_kept+=("${k_name[$i]}|$added|$step_limit")
     fi
   done
 
+  local dname dreason dadded dlimit
   if [ "${#missing[@]}" -eq 0 ] && [ "${#stale_hash[@]}" -eq 0 ] \
     && [ "${#drift_over[@]}" -eq 0 ] && [ "${#round_expired[@]}" -eq 0 ]; then
     [ "${#stale_time[@]}" -gt 0 ] && echo "[$label] WARN: markers older than 24h or with a bad timestamp: ${stale_time[*]}" >&2
+    # The only trace a commit keeps of lines a round step never saw.
+    if [ "${#round_kept[@]}" -gt 0 ]; then
+      for step in "${round_kept[@]}"; do
+        IFS='|' read -r dname dadded dlimit <<< "$step"
+        if [ "$dadded" -gt 0 ]; then
+          echo "[$label] NOTE: $dname 的章靠 round 通過，蓋章之後新增的 $dadded 行沒有重跑這一步（上限 $dlimit 行）" >&2
+        fi
+      done
+    fi
     return 0
   fi
 
@@ -661,7 +709,6 @@ pipeline_eval_gate() {
       echo "re-running the mark commands above stabilizes the hash — then commit again.)"
       echo ""
     fi
-    local dname dreason dadded dlimit
     if [ "${#round_expired[@]}" -gt 0 ]; then
       echo "這些步驟的章無法對應到這一輪的最終內容，必須重跑："
       for step in "${round_expired[@]}"; do
@@ -675,8 +722,16 @@ pipeline_eval_gate() {
       echo "這些步驟跑完後又改了太多，必須重跑："
       for step in "${drift_over[@]}"; do
         IFS='|' read -r dname dadded dlimit <<< "$step"
-        echo "  - $dname: 之後新增 $dadded 行，上限 $dlimit 行（round_drift 的排除路徑不計）"
+        echo "  - $dname: 之後新增 $dadded 行，上限 $dlimit 行（round_drift 的上限與它看過而且還在的行數取小者；排除路徑不計）"
         echo "    → re-run $(pipeline_step_help "$dname" "$mark_cmd")"
+      done
+      echo ""
+    fi
+    if [ "${#round_kept[@]}" -gt 0 ]; then
+      echo "這些步驟不用重跑（章仍有效）："
+      for step in "${round_kept[@]}"; do
+        IFS='|' read -r dname dadded dlimit <<< "$step"
+        echo "  - $dname: 之後新增 $dadded 行，在上限 $dlimit 行內"
       done
       echo ""
     fi

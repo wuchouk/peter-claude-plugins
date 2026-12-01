@@ -92,18 +92,105 @@ bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
 if git commit -qm "feat: x" 2>/dev/null; then pass "真實 git commit 通過"; else fail "真實 git commit 仍被擋"; fi
 
 echo ""
-echo "=== B) review 仍停在舊 hash → 擋下 ==="
+echo "=== B) review 之後又加了超過上限的內容 → 擋下 ==="
 new_repo stale-review
 add_lines app.py 10 A
 bash "$MARK" review >/dev/null              # review 蓋在 A
-add_lines app.py 8 B
+add_lines app.py 400 B                      # 遠超過 round_drift 的絕對上限
 bash "$MARK" simplify >/dev/null            # simplify + tests 蓋在 B
 bash "$MARK" verify-tests >/dev/null
 bash "$MARK" security >/dev/null
-{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下" || fail "gate 放行了（review 沒看過最終內容）"
-printf '%s' "$GATE_OUT" | grep -q "review" && pass "訊息指出是 review 要重跑" || fail "訊息沒指出 review：$GATE_OUT"
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "gate 擋下" || fail "gate 放行了（review 沒看過 400 行新內容）"
+printf '%s' "$GATE_OUT" | grep -q "re-run /review" && pass "訊息指出是 review 要重跑" || fail "訊息沒指出 review：$GATE_OUT"
 bash "$PLUGIN/scripts/install-git-hook.sh" >/dev/null 2>&1
 if git commit -qm "feat: x" 2>/dev/null; then fail "真實 git commit 沒被擋"; else pass "真實 git commit 被擋"; fi
+
+echo ""
+echo "=== B2) review 之後的小修（8 行），security + tests 蓋在最終內容 → 放行 ==="
+new_repo review-small-fix
+add_lines app.py 10 A
+bash "$MARK" simplify >/dev/null
+bash "$MARK" review >/dev/null              # review 蓋在 A
+add_lines app.py 8 B                        # security review 指出問題後的修正
+bash "$MARK" security >/dev/null            # security + tests 蓋在 B
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "B2 gate 放行（小修不用重跑 review）" || fail "B2 gate 擋下了：$(printf "%s" "$GATE_OUT" | head -8)"
+
+echo ""
+echo "=== B3) 四個章都蓋好後又改 10 行 → 擋下，但只叫你重跑 security 與 tests ==="
+new_repo all-marked-then-edit
+add_lines app.py 10 A
+for s in simplify review security verify-tests; do bash "$MARK" "$s" >/dev/null; done
+add_lines app.py 10 B
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "B3 gate 擋下（security 與 tests 沒看過最終內容）" || fail "B3 gate 放行了"
+printf '%s' "$GATE_OUT" | grep -q "re-run /security-review" && pass "B3 訊息要求重跑 security" || fail "B3 訊息沒要求 security：$GATE_OUT"
+printf '%s' "$GATE_OUT" | grep -q "re-run /verify-tests" && pass "B3 訊息要求重跑 tests" || fail "B3 訊息沒要求 tests：$GATE_OUT"
+printf '%s' "$GATE_OUT" | grep -qE "re-run /(review|simplify)" \
+  && fail "B3 訊息仍叫人重跑 review 或 simplify：$GATE_OUT" || pass "B3 訊息沒有叫人重跑 review 或 simplify"
+printf '%s' "$GATE_OUT" | grep -A3 "不用重跑" | grep -q "review" && pass "B3 訊息寫明 review 不用重跑" || fail "B3 訊息沒說 review 不用重跑：$GATE_OUT"
+
+echo ""
+echo "=== B4) 接 B3：只重蓋 security 與 tests → 放行 ==="
+bash "$MARK" security >/dev/null
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" = "0" ]; } && pass "B4 gate 放行" || fail "B4 gate 擋下了：$(printf "%s" "$GATE_OUT" | head -8)"
+
+echo ""
+echo "=== B5) security 沒有跟著放寬：security 之後的小修 → 擋下 ==="
+new_repo security-stays-strict
+add_lines app.py 10 A
+bash "$MARK" security >/dev/null            # security 蓋在 A
+add_lines app.py 8 B
+bash "$MARK" simplify >/dev/null
+bash "$MARK" review >/dev/null
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "B5 gate 擋下" || fail "B5 gate 放行了（security 沒看過最終內容）"
+printf '%s' "$GATE_OUT" | grep -q "re-run /security-review" && pass "B5 訊息要求重跑 security" || fail "B5 訊息沒要求 security：$GATE_OUT"
+
+echo ""
+echo "=== B6) 章蓋在空的 staged 內容上，之後才 stage 30 行 → 擋下（沒看過的不能背書）==="
+# round 的上限以前只看「之後加了幾行」，不看這個步驟蓋章時看過多少。先跑 /review 再 git add、
+# 或同一個 HEAD 上換做另一件事，章就蓋在跟最終內容無關的東西上，30 行整段沒人審卻在 40 行的
+# 下限內。現在新增行數不得超過它蓋章時看過的行數。
+new_repo marked-on-empty
+bash "$MARK" simplify >/dev/null            # 兩個章都蓋在空的 staged diff 上
+bash "$MARK" review >/dev/null
+add_lines app.py 30 A
+bash "$MARK" security >/dev/null
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "B6 gate 擋下" || fail "B6 gate 放行了（review 一行都沒看過）"
+printf '%s' "$GATE_OUT" | grep -q "re-run /review" && pass "B6 訊息要求重跑 review" || fail "B6 訊息沒要求 review：$GATE_OUT"
+
+echo ""
+echo "=== B7) staged_tree 不是 hash（state 檔被改過）→ 不拿去當 git 參數，照擋 ==="
+# staged_tree 直接接在 git diff 後面。寫成 --output=<檔名> 時 git 會把 numstat 寫進那個檔、
+# stdout 變空，變動量算成 0，本來超過上限的 300 行就放行了。
+new_repo tree-not-a-hash
+add_lines app.py 10 A
+bash "$MARK" simplify >/dev/null
+bash "$MARK" review >/dev/null
+add_lines app.py 300 B
+bash "$MARK" security >/dev/null
+bash "$MARK" verify-tests >/dev/null
+jq '.simplify.staged_tree = "--output=leak.txt" | .review.staged_tree = "--output=leak.txt"' \
+  .claude/pipeline-state.json > state.tmp && mv state.tmp .claude/pipeline-state.json
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "B7 gate 擋下" || fail "B7 gate 放行了（staged_tree 被當成 git 選項）"
+[ ! -e leak.txt ] && pass "B7 沒有檔案被寫出來" || fail "B7 git 把輸出寫進了 leak.txt"
+
+echo ""
+echo "=== B8) 章蓋在後來整份拿掉的內容上 → 擋下（看過的行已經不在最終內容裡）==="
+# B6 的另一半：同一個 HEAD 上換做另一件事。章看過 100 行，但那 100 行後來全部拿掉，
+# 最終內容是另外 30 行。只比「看過幾行」會放行（100 ≥ 30），要比的是看過而且還在的行數。
+new_repo marked-on-other-work
+add_lines other.py 100 X
+bash "$MARK" simplify >/dev/null
+bash "$MARK" review >/dev/null
+git rm -q --cached other.py
+add_lines feature.py 30 A
+bash "$MARK" security >/dev/null
+bash "$MARK" verify-tests >/dev/null
+{ gate_run commit; [ "$GATE_RC" != "0" ]; } && pass "B8 gate 擋下" || fail "B8 gate 放行了（review 看過的內容一行都不在最終內容裡）"
+printf '%s' "$GATE_OUT" | grep -q "re-run /review" && pass "B8 訊息要求重跑 review" || fail "B8 訊息沒要求 review：$GATE_OUT"
 
 echo ""
 echo "=== C) 完全沒蓋 simplify → 擋下 ==="
@@ -1262,6 +1349,11 @@ guard_run pretooluse "chore: 更新報價"
 bash "$MARK" review >/dev/null
 both_layers allow "Z1 蓋了 review → 兩層都放行"
 printf '%s' "$BOTH_OUT" | grep -q "輕量級" && pass "Z1 放行時說明走的是輕量級" || fail "Z1 沒印說明：$BOTH_OUT"
+#      review 在完整 gate 是 round，但輕量級裡它後面沒有別的步驟，所以章蓋好之後資料再變就要重蓋。
+echo "x,y" >> data/prices.csv; git add data/prices.csv
+guard_run pretooluse "chore: 更新報價"
+{ [ "$G_RC" = "2" ] && printf '%s' "$G_OUT" | grep -q "re-run /review"; } \
+  && pass "Z1 輕量級的 review 章過期 → 擋下並要求重跑 review" || fail "Z1 過期的 review 章被採信（rc=${G_RC}）：$G_OUT"
 
 # Z2 — csv 混一個 .py → 完整 gate（只蓋 review 不夠）
 new_repo light-mixed
